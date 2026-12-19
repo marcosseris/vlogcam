@@ -1,6 +1,7 @@
 package com.vlogcam.app.camera
 
 import android.Manifest
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.ContentUris
 import android.content.ContentValues
@@ -17,6 +18,7 @@ import android.provider.MediaStore
 import android.util.Log
 import android.util.Range
 import android.view.Surface
+import android.view.animation.PathInterpolator
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.core.AspectRatio
@@ -70,6 +72,8 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.ln
 
 private const val TAG = "VlogCam"
 private const val ALBUM = "DCIM/VlogCam"
@@ -101,6 +105,7 @@ class CameraEngine(private val context: Context) {
     private var lensKey: String? = null
     private var lastBackLensKey: String? = null
     private var rotation = Surface.ROTATION_0
+    private var zoomAnimator: ValueAnimator? = null
 
     // ---------------------------------------------------------------- lifecycle
 
@@ -124,6 +129,7 @@ class CameraEngine(private val context: Context) {
     }
 
     fun release() {
+        cancelZoomRamp()
         recording?.stop()
         recording = null
         provider?.unbindAll()
@@ -349,6 +355,7 @@ class CameraEngine(private val context: Context) {
         }
         val caps = capabilitiesFor(lens)
 
+        cancelZoomRamp()
         camera?.cameraInfo?.zoomState?.removeObservers(lifecycleOwner)
         p.unbindAll()
         camera = null
@@ -643,7 +650,7 @@ class CameraEngine(private val context: Context) {
         if (lens.facing != CameraSelector.LENS_FACING_FRONT) lastBackLensKey = lens.key
         if (cur != null && cur.cameraId == lens.cameraId && camera != null) {
             lensKey = lens.key
-            camera?.cameraControl?.setZoomRatio(lens.zoomRatio)
+            rampZoomTo(lens.zoomRatio)
             _state.update { it.copy(activeLensKey = lens.key) }
             return
         }
@@ -665,11 +672,49 @@ class CameraEngine(private val context: Context) {
     }
 
     fun setZoom(ratio: Float) {
+        cancelZoomRamp()
         val st = _state.value
         camera?.cameraControl?.setZoomRatio(ratio.coerceIn(st.minZoom, st.maxZoom))
     }
 
     fun pinchZoom(scale: Float) = setZoom(_state.value.zoomRatio * scale)
+
+    /**
+     * Glides the zoom to [target] instead of cutting. The ramp runs in log space so each
+     * doubling (0.5x→1x, 1x→2x) takes the same share of the time, which reads as an even
+     * push-in rather than one that rushes at the long end. Longer jumps take a little longer.
+     */
+    private fun rampZoomTo(target: Float) {
+        val cam = camera ?: return
+        val st = _state.value
+        val to = target.coerceIn(st.minZoom, st.maxZoom)
+        val from = st.zoomRatio.coerceIn(st.minZoom, st.maxZoom)
+        cancelZoomRamp()
+        val stops = abs(ln(to / from)) / ln(2f)
+        if (stops < 0.02f) {
+            cam.cameraControl.setZoomRatio(to)
+            return
+        }
+        val logFrom = ln(from)
+        val logTo = ln(to)
+        zoomAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = (260 + 160 * stops).toLong().coerceAtMost(620)
+            interpolator = PathInterpolator(0.4f, 0f, 0.2f, 1f)
+            addUpdateListener { a ->
+                val t = a.animatedValue as Float
+                camera?.cameraControl?.setZoomRatio(exp(logFrom + (logTo - logFrom) * t))
+            }
+            start()
+        }
+    }
+
+    private fun cancelZoomRamp() {
+        zoomAnimator?.let {
+            it.removeAllUpdateListeners()
+            it.cancel()
+        }
+        zoomAnimator = null
+    }
 
     fun focusAt(point: MeteringPoint, lock: Boolean) {
         val cam = camera ?: return
