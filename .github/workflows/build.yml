@@ -14,6 +14,10 @@ jobs:
           distribution: temurin
           java-version: 17
       - uses: android-actions/setup-android@v3
+        with:
+          # The default also asks for the retired 'tools' package, which no longer exists
+          # and fails the job. Gradle fetches the platform and build tools it needs itself.
+          packages: platform-tools
       - name: Build
         run: ./gradlew assembleRelease --no-daemon
       - uses: actions/upload-artifact@v4
