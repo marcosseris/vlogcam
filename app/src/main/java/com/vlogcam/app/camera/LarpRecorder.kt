@@ -34,8 +34,8 @@ private const val SAMPLE_RATE = 48_000
 
 internal data class FeedSpec(val size: Size, val fps: Int, val bitrate: Int)
 
-/** Average frame rate, leaving out the first second while the cameras settle. */
-internal class RateMeter {
+/** Average frame rate, leaving out the first [skipUs] while the cameras settle. */
+internal class RateMeter(private val skipUs: Long = 1_000_000) {
     private var start = -1L
     private var from = -1L
     private var last = -1L
@@ -45,7 +45,7 @@ internal class RateMeter {
     fun add(timeUs: Long) {
         if (start < 0) start = timeUs
         last = timeUs
-        if (timeUs - start < 1_000_000) {
+        if (timeUs - start < skipUs) {
             early++
         } else {
             if (from < 0) from = timeUs
@@ -53,7 +53,7 @@ internal class RateMeter {
         }
     }
 
-    /** True once there's enough past the first second to judge by. */
+    /** True once there's enough past the start to judge by. */
     val settled get() = frames >= 10
 
     /** Falls back to the whole take when it's too short to skip anything. */
@@ -64,32 +64,27 @@ internal class RateMeter {
     }
 }
 
-internal data class DualResult(
-    val mainUri: Uri?,
-    /** Frame rates that actually reached each file. */
-    val mainFps: Float,
-    val ultrawideFps: Float,
+internal data class TakeResult(
+    val uri: Uri?,
+    /** Frame rate that actually reached the file. */
+    val fps: Float,
     val error: String?,
 )
 
 /**
- * Encodes two camera feeds to two HEVC files at once. Both files carry the same soundtrack and
- * share a clock, so they line up in an editor. Good for one take: make a new one afterwards.
+ * Encodes one camera feed and the microphone to HEVC video. Good for one take: make a new one afterwards.
  *
  * Everything except the audio loop and file closing runs on one media thread.
  */
-internal class DualRecorder(private val context: Context, mainSpec: FeedSpec, ultrawideSpec: FeedSpec) {
+internal class LarpRecorder(private val context: Context, spec: FeedSpec) {
 
     private val thread = HandlerThread("larp-media", Process.THREAD_PRIORITY_VIDEO).apply { start() }
     private val handler = Handler(thread.looper)
     private val io = Executors.newSingleThreadExecutor()
 
-    private val main: Feed
-    private val ultrawide: Feed
-    private val feeds: List<Feed>
+    private val feed: Feed
 
-    val mainSurface: Surface get() = main.surface
-    val ultrawideSurface: Surface get() = ultrawide.surface
+    val surface: Surface get() = feed.surface
 
     private enum class Phase { IDLE, WAITING, WRITING, STOPPING, DONE }
 
@@ -99,25 +94,20 @@ internal class DualRecorder(private val context: Context, mainSpec: FeedSpec, ul
     private var orientation = 0
     private var error: String? = null
     private var onProgress: (Long, Float, Long) -> Unit = { _, _, _ -> }
-    private var onFinished: (DualResult) -> Unit = {}
+    private var onFinished: (TakeResult) -> Unit = {}
 
     private var audio: AudioLoop? = null
     private var audioFormat: MediaFormat? = null
     private val pendingAudio = ArrayDeque<Sample>()
 
     init {
-        var first: Feed? = null
         try {
-            first = Feed(mainSpec, "MAIN")
-            ultrawide = Feed(ultrawideSpec, "ULTRAWIDE")
-            main = first
+            feed = Feed(spec)
         } catch (e: Exception) {
-            first?.release()
             thread.quitSafely()
             io.shutdown()
             throw e
         }
-        feeds = listOf(main, ultrawide)
     }
 
     // ---------------------------------------------------------------- control
@@ -127,7 +117,7 @@ internal class DualRecorder(private val context: Context, mainSpec: FeedSpec, ul
         orientationHint: Int,
         withAudio: Boolean,
         onProgress: (durationNanos: Long, audioLevel: Float, bytes: Long) -> Unit,
-        onFinished: (DualResult) -> Unit,
+        onFinished: (TakeResult) -> Unit,
     ) = handler.post {
         if (phase != Phase.IDLE) return@post
         baseName = name
@@ -142,8 +132,7 @@ internal class DualRecorder(private val context: Context, mainSpec: FeedSpec, ul
         }
         handler.postDelayed({
             if (phase == Phase.WAITING) {
-                val silent = feeds.firstOrNull { it.firstPts < 0 }
-                fail(if (silent != null) "no video arrived from the ${silent.name.lowercase()} camera" else "the encoder didn't start")
+                fail(if (feed.firstPts < 0) "no video arrived from the main camera" else "the encoder didn't start")
             }
         }, 4000)
         handler.post(progressTick)
@@ -157,18 +146,18 @@ internal class DualRecorder(private val context: Context, mainSpec: FeedSpec, ul
         if (phase != Phase.WAITING && phase != Phase.WRITING) return
         phase = Phase.STOPPING
         audio?.stop()
-        feeds.forEach { f -> runCatching { f.codec.signalEndOfInputStream() }.onFailure { f.ended = true } }
+        runCatching { feed.codec.signalEndOfInputStream() }.onFailure { feed.ended = true }
         handler.postDelayed({ finalizeFiles() }, 2500)
         checkEnded()
     }
 
     private fun checkEnded() {
-        if (phase == Phase.STOPPING && feeds.all { it.ended } && audio?.running != true) finalizeFiles()
+        if (phase == Phase.STOPPING && feed.ended && audio?.running != true) finalizeFiles()
     }
 
     private fun fail(message: String) {
         if (phase == Phase.DONE || phase == Phase.IDLE) return
-        Log.e(TAG, "Dual recording failed: $message")
+        Log.e(TAG, "LARP recording failed: $message")
         if (error == null) error = message
         audio?.stop()
         finalizeFiles()
@@ -182,16 +171,12 @@ internal class DualRecorder(private val context: Context, mainSpec: FeedSpec, ul
         }
         phase = Phase.DONE
         handler.removeCallbacksAndMessages(null)
-        feeds.forEach { it.closeAll() }
+        feed.closeAll()
         io.execute {
             // Runs after the closes above have been processed.
+            val uri = feed.savedUri
             onFinished(
-                DualResult(
-                    mainUri = main.savedUri ?: ultrawide.savedUri,
-                    mainFps = main.measuredFps(),
-                    ultrawideFps = ultrawide.measuredFps(),
-                    error = error ?: "nothing was recorded".takeIf { feeds.all { it.savedUri == null } },
-                ),
+                TakeResult(uri, feed.measuredFps(), error ?: "nothing was recorded".takeIf { uri == null }),
             )
         }
     }
@@ -201,7 +186,7 @@ internal class DualRecorder(private val context: Context, mainSpec: FeedSpec, ul
         handler.post {
             phase = Phase.DONE
             audio?.stop()
-            feeds.forEach { it.release() }
+            feed.release()
             io.shutdown()
             thread.quitSafely()
         }
@@ -210,8 +195,8 @@ internal class DualRecorder(private val context: Context, mainSpec: FeedSpec, ul
     private val progressTick = object : Runnable {
         override fun run() {
             if (phase != Phase.WAITING && phase != Phase.WRITING) return
-            val length = if (main.firstPts < 0) 0 else main.lastPts - main.firstPts
-            onProgress(length * 1000, audio?.level ?: 0f, feeds.sumOf { it.bytes })
+            val length = if (feed.firstPts < 0) 0 else feed.lastPts - feed.firstPts
+            onProgress(length * 1000, audio?.level ?: 0f, feed.bytes)
             handler.postDelayed(this, 200)
         }
     }
@@ -229,7 +214,7 @@ internal class DualRecorder(private val context: Context, mainSpec: FeedSpec, ul
 
     private fun maybeStartWriting() {
         if (muxing || phase == Phase.DONE) return
-        val videoReady = feeds.all { it.format != null && it.firstPts >= 0 }
+        val videoReady = feed.format != null && feed.firstPts >= 0
         if (videoReady && (audio == null || audioFormat != null)) {
             startWriting()
             if (phase == Phase.WAITING) phase = Phase.WRITING
@@ -237,26 +222,20 @@ internal class DualRecorder(private val context: Context, mainSpec: FeedSpec, ul
     }
 
     private fun startWriting() {
-        val live = feeds.filter { it.format != null && it.firstPts >= 0 }
-        if (live.isEmpty()) return
+        if (feed.format == null || feed.firstPts < 0) return
         muxing = true
-        val base = live.minOf { it.firstPts }
-        live.forEach { it.current = Segment(it, base) }
-        live.forEach { f ->
-            f.pending.forEach { f.writeVideo(it.data, it.info) }
-            f.pending.clear()
-        }
-        pendingAudio.forEach(::writeAudio)
+        feed.current = Segment(feed.firstPts)
+        feed.pending.forEach { feed.writeVideo(it.data, it.info) }
+        feed.pending.clear()
+        pendingAudio.forEach(feed::writeAudio)
         pendingAudio.clear()
     }
 
     private fun onAudio(sample: Sample) {
         if (phase == Phase.DONE) return
         if (!muxing) pendingAudio += sample
-        else guarded { writeAudio(sample) }
+        else guarded { feed.writeAudio(sample) }
     }
-
-    private fun writeAudio(sample: Sample) = feeds.forEach { it.writeAudio(sample) }
 
     private inline fun guarded(block: () -> Unit) {
         try {
@@ -268,7 +247,7 @@ internal class DualRecorder(private val context: Context, mainSpec: FeedSpec, ul
     }
 
     /** One output file. Long takes roll over into several. */
-    private inner class Segment(feed: Feed, val base: Long) {
+    private inner class Segment(val base: Long) {
         private val uri: Uri
         private val fd: ParcelFileDescriptor
         private val muxer: MediaMuxer
@@ -281,7 +260,7 @@ internal class DualRecorder(private val context: Context, mainSpec: FeedSpec, ul
         init {
             val part = ++feed.parts
             val values = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, "${baseName}_${feed.name}" + if (part > 1) "_$part" else "")
+                put(MediaStore.MediaColumns.DISPLAY_NAME, baseName + if (part > 1) "_$part" else "")
                 put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
                 put(MediaStore.MediaColumns.RELATIVE_PATH, ALBUM)
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
@@ -325,7 +304,7 @@ internal class DualRecorder(private val context: Context, mainSpec: FeedSpec, ul
 
     // ---------------------------------------------------------------- video
 
-    private inner class Feed(private val spec: FeedSpec, val name: String) {
+    private inner class Feed(private val spec: FeedSpec) {
         val codec: MediaCodec
         val surface: Surface
         var format: MediaFormat? = null
@@ -352,7 +331,7 @@ internal class DualRecorder(private val context: Context, mainSpec: FeedSpec, ul
                 setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
                 setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
                 setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
-                // Without this the encoder may clock itself for less than two live 4K feeds need.
+                // Without this the encoder may clock itself for less than live 4K60 needs.
                 setInteger(MediaFormat.KEY_OPERATING_RATE, spec.fps)
             }
             val encoder = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
@@ -392,13 +371,13 @@ internal class DualRecorder(private val context: Context, mainSpec: FeedSpec, ul
                     if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) ended = true
                     codec.releaseOutputBuffer(index, false)
                 } catch (e: IllegalStateException) {
-                    Log.w(TAG, "$name encoder already stopped", e)
+                    Log.w(TAG, "Encoder already stopped", e)
                 }
                 checkEnded()
             }
 
             override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) =
-                fail("the ${name.lowercase()} encoder stopped (${e.diagnosticInfo})")
+                fail("the encoder stopped (${e.diagnosticInfo})")
         }
 
         private fun onVideo(buffer: ByteBuffer, info: MediaCodec.BufferInfo) {
@@ -428,7 +407,7 @@ internal class DualRecorder(private val context: Context, mainSpec: FeedSpec, ul
             if (isKey && seg.bytes > MAX_FILE_BYTES) {
                 previous?.let(::finish)
                 previous = seg
-                seg = Segment(this, info.presentationTimeUs)
+                seg = Segment(info.presentationTimeUs)
                 current = seg
                 if (audio == null) {
                     previous?.let(::finish)

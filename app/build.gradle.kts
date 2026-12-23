@@ -12,8 +12,8 @@ android {
         applicationId = "com.vlogcam.app"
         minSdk = 29
         targetSdk = 36
-        versionCode = 3
-        versionName = "1.2"
+        versionCode = 4
+        versionName = "1.3"
     }
 
     // Android only installs an update signed with the same key as the installed app. Builds that have the

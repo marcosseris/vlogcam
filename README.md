@@ -24,18 +24,18 @@ and lets you switch off Google's image processing.
 - Bitrate: Standard (phone default), High (about 80 Mb/s at 4K30) or Max (150–200 Mb/s at 4K).
 - Stabilisation: Off / Standard / **Active** (the strongest EIS mode, also applied to the viewfinder), plus an OIS on/off switch.
 - Night button: turns on Android's low‑light boost for video.
-- **LARP** button (next to the resolution readout): records the main camera at 4K60 and the ultrawide at 4K30 *at the same time*, as two files. See below.
+- **LARP** button (next to the resolution readout): records the main camera at 4K60 while the viewfinder shows the ultrawide. See below.
 - Pause and resume, a recording timer, a live mic level meter, and support for USB‑C and Bluetooth mics.
 - If the phone can't combine everything you asked for (for example 4K60 + HDR + Active stabilisation),
   the app falls back step by step and tells you exactly what changed. It never fails silently.
 
-**LARP mode (main + ultrawide together)**
+**LARP mode (ultrawide viewfinder)**
 - Tap **LARP** to turn it on (it goes red), then use the record button as usual. Tap it again to go back.
-- The viewfinder shows the ultrawide with a rectangle around what the main camera is recording. Zooming
-  (pinch or lens buttons) zooms the main camera's file and shrinks the rectangle; the ultrawide always records its full view.
-- Saves `VLOG_…_MAIN.mp4` and `VLOG_…_ULTRAWIDE.mp4` in HEVC at up to 200 and 150 Mb/s, both with the same soundtrack so they line up in an editor.
-  That's about 2.5 GB a minute; long takes are split into parts before 4 GB.
-- LARP checks the real speed when you turn it on. If the phone can't run 4K60 + 4K30 together (some accept it, then run at 30) it steps down and says so, and after a take it tells you if either file fell short of its frame rate.
+- The viewfinder shows the ultrawide with a rectangle around what the main camera records, so you can see what's about to
+  enter the shot. Zooming (pinch or lens buttons) zooms the recording and shrinks the rectangle. The ultrawide isn't recorded.
+- Saves 4K60 HEVC at up to 200 Mb/s, about 1.5 GB a minute. Long takes are split into parts before 4 GB.
+- Running a second lens can drag the main one down to 30 fps, so LARP measures the real speed when you turn it on. If it has to,
+  it shows the ultrawide at half rate, or switches the viewfinder to the main camera during takes, to keep the recording at 60.
 - SDR only, with no electronic stabilisation, pause or tap to focus. The rectangle is worked out from the lens specs, so very close subjects can sit slightly off.
 
 **Photo**
@@ -86,7 +86,7 @@ Some things only Google's own camera app can do:
   largest size the phone offers.
 - Exactly which combinations of 4K60, HDR and stabilisation the 9a allows depends on the hardware. The
   settings screen dims anything the current lens doesn't support.
-- The same goes for LARP: Android only promises apps two lenses at once at lower resolutions, so whether 4K60 + 4K30 runs is up to the phone.
+- LARP's live ultrawide view during a take depends on the phone running two lenses at 60 fps, which Android doesn't promise.
 
 ## Tech
 
@@ -94,8 +94,8 @@ Kotlin · Jetpack Compose with Material 3 (wallpaper colours on Android 12+) · 
 
 Code layout:
 - `camera/CameraEngine.kt`: lens discovery, capability detection, binding with fallbacks, recording and capture.
-- `camera/LarpCamera.kt`: main + ultrawide capture, straight on Camera2 because CameraX can't use two rear lenses at once.
-- `camera/CropRenderer.kt`, `camera/DualRecorder.kt`: the main camera's zoom, and encoding and saving both files.
+- `camera/LarpCamera.kt`: main camera capture with an ultrawide view, straight on Camera2 because CameraX can't use two rear lenses at once.
+- `camera/CropRenderer.kt`, `camera/LarpRecorder.kt`: the main camera's zoom, and encoding and saving its file.
 - `ui/CameraScreen.kt`: the viewfinder and controls.
 - `ui/SettingsScreen.kt`: the settings page.
 - `data/`: the settings model and its persistence.

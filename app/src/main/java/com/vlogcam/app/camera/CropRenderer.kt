@@ -20,13 +20,15 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlin.math.cos
+import kotlin.math.sin
 
 /**
  * Copies camera frames into a video encoder, cropped to [zoom]. Zooming here rather than on the
  * camera request keeps it off the ultrawide, which shares that request with the main lens.
  *
  * Frames are passed on in the sensor's own (landscape) orientation, exactly as the camera would
- * deliver them to an encoder directly, so the file's rotation tag means the same for both feeds.
+ * deliver them to an encoder directly, and the file's rotation tag turns them upright.
  */
 internal class CropRenderer(private val size: Size, encoderSurface: Surface) {
 
@@ -48,6 +50,12 @@ internal class CropRenderer(private val size: Size, encoderSurface: Surface) {
     private var texture: SurfaceTexture? = null
     private var program = 0
     private var zoomLocation = 0
+    private var rotationLocation = 0
+    private var config: EGLConfig? = null
+    private var viewSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var viewSize = Size(0, 0)
+    private var viewRotation = 0
+    private var frame = 0
     private var active = true
 
     init {
@@ -82,6 +90,7 @@ internal class CropRenderer(private val size: Size, encoderSurface: Surface) {
             EGL14.EGL_NONE,
         )
         check(EGL14.eglChooseConfig(display, attributes, 0, configs, 0, 1, count, 0) && count[0] > 0) { "No recordable EGL config" }
+        config = configs[0]
         eglContext = EGL14.eglCreateContext(
             display, configs[0], EGL14.EGL_NO_CONTEXT,
             intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE), 0,
@@ -100,11 +109,11 @@ internal class CropRenderer(private val size: Size, encoderSurface: Surface) {
         check(linked[0] == GLES20.GL_TRUE) { "Shader link failed: ${GLES20.glGetProgramInfoLog(program)}" }
         GLES20.glUseProgram(program)
         zoomLocation = GLES20.glGetUniformLocation(program, "uZoom")
+        rotationLocation = GLES20.glGetUniformLocation(program, "uRotation")
 
         val position = GLES20.glGetAttribLocation(program, "aPosition")
         GLES20.glEnableVertexAttribArray(position)
         GLES20.glVertexAttribPointer(position, 2, GLES20.GL_FLOAT, false, 0, QUAD)
-        GLES20.glViewport(0, 0, size.width, size.height)
 
         val ids = IntArray(1)
         GLES20.glGenTextures(1, ids, 0)
@@ -138,12 +147,46 @@ internal class CropRenderer(private val size: Size, encoderSurface: Surface) {
         try {
             st.updateTexImage()
             if (!active || !encoding) return
-            GLES20.glUniform1f(zoomLocation, zoom)
-            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+            paint(size, 0)
             EGLExt.eglPresentationTimeANDROID(display, eglSurface, st.timestamp)
             EGL14.eglSwapBuffers(display, eglSurface)
+            // The screen gets every other frame, so it never competes with the recording.
+            if (viewSurface != EGL14.EGL_NO_SURFACE && frame++ % 2 == 0) drawView()
         } catch (e: RuntimeException) {
             Log.w("VlogCam", "Dropped a main camera frame", e)
+        }
+    }
+
+    private fun paint(target: Size, rotation: Int) {
+        GLES20.glViewport(0, 0, target.width, target.height)
+        GLES20.glUniform1f(zoomLocation, zoom)
+        val radians = Math.toRadians(rotation.toDouble())
+        GLES20.glUniform2f(rotationLocation, cos(radians).toFloat(), sin(radians).toFloat())
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+    }
+
+    private fun drawView() {
+        if (EGL14.eglMakeCurrent(display, viewSurface, viewSurface, eglContext)) {
+            EGL14.eglSwapInterval(display, 0)
+            paint(viewSize, viewRotation)
+            EGL14.eglSwapBuffers(display, viewSurface)
+        }
+        EGL14.eglMakeCurrent(display, eglSurface, eglSurface, eglContext)
+    }
+
+    /** Also shows what's being recorded on [surface], turned [rotation] degrees clockwise. Null to stop. */
+    fun setView(surface: Surface?, viewSize: Size, rotation: Int) {
+        handler.post {
+            if (viewSurface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, viewSurface)
+            viewSurface = EGL14.EGL_NO_SURFACE
+            this.viewSize = viewSize
+            viewRotation = rotation
+            if (surface == null || !surface.isValid || !active) return@post
+            try {
+                viewSurface = EGL14.eglCreateWindowSurface(display, config, surface, intArrayOf(EGL14.EGL_NONE), 0)
+            } catch (e: IllegalArgumentException) {
+                Log.w("VlogCam", "No recording view", e)
+            }
         }
     }
 
@@ -163,6 +206,7 @@ internal class CropRenderer(private val size: Size, encoderSurface: Surface) {
             texture?.release()
             if (display != EGL14.EGL_NO_DISPLAY) {
                 EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+                if (viewSurface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, viewSurface)
                 if (eglSurface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, eglSurface)
                 if (eglContext != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(display, eglContext)
                 EGL14.eglReleaseThread()
@@ -180,10 +224,12 @@ internal class CropRenderer(private val size: Size, encoderSurface: Surface) {
         const val VERTEX = """
             attribute vec4 aPosition;
             uniform float uZoom;
+            uniform vec2 uRotation; // cos, sin
             varying vec2 vTex;
             void main() {
                 gl_Position = aPosition;
-                vTex = vec2(0.5) + vec2(aPosition.x, -aPosition.y) * 0.5 / uZoom;
+                vec2 p = vec2(aPosition.x, -aPosition.y) * 0.5 / uZoom;
+                vTex = vec2(0.5) + vec2(uRotation.x * p.x + uRotation.y * p.y, uRotation.x * p.y - uRotation.y * p.x);
             }
         """
         const val FRAGMENT = """#extension GL_OES_EGL_image_external : require

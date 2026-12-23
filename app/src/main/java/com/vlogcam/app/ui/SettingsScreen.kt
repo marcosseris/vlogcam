@@ -170,8 +170,8 @@ fun SettingsScreen(
 
             Section("LARP", Icons.Rounded.Videocam) {
                 Footnote(
-                    "The LARP button next to the resolution records the main camera (4K60) and the ultrawide (4K30) as two files. " +
-                        "It uses its own resolution, frame rate and maximum bitrate, without HDR or electronic stabilisation.",
+                    "The LARP button next to the resolution records the main camera at 4K60 and maximum bitrate while the viewfinder " +
+                        "shows the ultrawide. The ultrawide isn't recorded. No HDR or electronic stabilisation.",
                 )
             }
 

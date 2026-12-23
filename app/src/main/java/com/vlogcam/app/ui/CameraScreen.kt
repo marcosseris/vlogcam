@@ -168,6 +168,7 @@ fun CameraScreen(
 
     val iconRotation by animateFloatAsState(uiRotation, tween(300), label = "rot")
     val larp = state.larp
+    val showMainOnly = larp != null && !larp.liveUltrawide && state.isRecording
     val aspect = if (state.mode == CaptureMode.VIDEO) 9f / 16f else 3f / 4f
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
@@ -186,6 +187,7 @@ fun CameraScreen(
         ) {
             if (state.larp != null) {
                 LarpPreview(engine, Modifier.fillMaxSize())
+                if (showMainOnly) LarpMainView(engine, Modifier.fillMaxSize())
             } else {
                 AndroidView(
                     factory = {
@@ -228,7 +230,7 @@ fun CameraScreen(
                     },
             )
 
-            if (larp != null) LarpOverlay(larp, state.zoomRatio, settings.showGrid) else if (settings.showGrid) GridOverlay()
+            if (larp != null && !showMainOnly) LarpOverlay(larp, state.zoomRatio, settings.showGrid) else if (settings.showGrid) GridOverlay()
             if (settings.showLevel) LevelOverlay()
             if (larp == null) focusPoint?.let { FocusRing(it, focusKey, locked = state.aeAfLocked) }
             ShutterFlash(state.captureCount, state.mode)
@@ -469,7 +471,7 @@ private fun ConfigChip(text: String, onClick: () -> Unit, modifier: Modifier = M
     }
 }
 
-/** Turns main + ultrawide recording on and off. Red while on. */
+/** Turns the ultrawide viewfinder with 4K60 main camera recording on and off. Red while on. */
 @Composable
 private fun LarpButton(on: Boolean, enabled: Boolean, onToggle: () -> Unit) {
     val container by animateColorAsState(if (on) VlogColors.Record else overlayColor, label = "larp")
@@ -513,6 +515,31 @@ private fun LarpPreview(engine: CameraEngine, modifier: Modifier) {
 
 private val LARP_PREVIEW = Size(1920, 1080)
 
+/** What's being recorded, for takes where the ultrawide has to be off. Covers the ultrawide view. */
+@Composable
+private fun LarpMainView(engine: CameraEngine, modifier: Modifier) {
+    AndroidView(
+        factory = { context ->
+            SurfaceView(context).apply {
+                setZOrderMediaOverlay(true)
+                holder.setFixedSize(LARP_MAIN_VIEW.width, LARP_MAIN_VIEW.height)
+                holder.addCallback(object : SurfaceHolder.Callback {
+                    override fun surfaceCreated(holder: SurfaceHolder) = Unit
+                    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                        if (width == LARP_MAIN_VIEW.width && height == LARP_MAIN_VIEW.height) {
+                            engine.setLarpMainView(holder.surface, LARP_MAIN_VIEW)
+                        }
+                    }
+                    override fun surfaceDestroyed(holder: SurfaceHolder) = engine.setLarpMainView(null, LARP_MAIN_VIEW)
+                })
+            }
+        },
+        modifier = modifier,
+    )
+}
+
+private val LARP_MAIN_VIEW = Size(1080, 1920)
+
 /** Outlines what the main camera is recording within the ultrawide picture. */
 @Composable
 private fun LarpOverlay(larp: LarpState, zoom: Float, showGrid: Boolean) {
@@ -541,7 +568,7 @@ private fun LarpOverlay(larp: LarpState, zoom: Float, showGrid: Boolean) {
             Modifier.offset(y = -height / 2 - 18.dp),
         )
         FeedLabel(
-            "Ultrawide · ${larp.ultrawideLabel}", overlayColor, MaterialTheme.colorScheme.onSurface,
+            "Ultrawide · view only", overlayColor, MaterialTheme.colorScheme.onSurface,
             Modifier.align(Alignment.TopStart).padding(12.dp),
         )
     }

@@ -27,22 +27,28 @@ import java.util.concurrent.Executor
 
 private const val TAG = "VlogCam"
 
-/** What each camera records in LARP mode. */
-internal data class LarpPlan(val main: VideoResolution, val mainFps: Int, val ultrawide: VideoResolution) {
-    val ultrawideFps get() = 30
-    val mainLabel get() = "${main.label}$mainFps"
-    val ultrawideLabel get() = "${ultrawide.label}$ultrawideFps"
+/** What the main camera records in LARP mode. */
+internal data class LarpPlan(val res: VideoResolution, val fps: Int) {
+    val label get() = "${res.label}$fps"
 
     companion object {
         /** What LARP is for, then what to settle for if the phone refuses it. */
         val LADDER = listOf(
-            LarpPlan(VideoResolution.UHD, 60, VideoResolution.UHD),
-            LarpPlan(VideoResolution.UHD, 30, VideoResolution.UHD),
-            LarpPlan(VideoResolution.UHD, 60, VideoResolution.FHD),
-            LarpPlan(VideoResolution.UHD, 30, VideoResolution.FHD),
-            LarpPlan(VideoResolution.FHD, 30, VideoResolution.FHD),
+            LarpPlan(VideoResolution.UHD, 60),
+            LarpPlan(VideoResolution.UHD, 30),
+            LarpPlan(VideoResolution.FHD, 30),
         )
     }
+}
+
+/** How the ultrawide viewfinder behaves during a take, best first. Running that lens can slow the main one down. */
+internal enum class WideView {
+    /** Live on every frame. */
+    FULL,
+    /** Live at half the recording's frame rate. */
+    HALF,
+    /** Off, leaving the phone free to run the main camera alone. */
+    OFF,
 }
 
 /** Width of a lens's 16:9 picture at a distance of 1. The ratio of two of these is their relative framing. */
@@ -50,7 +56,7 @@ internal fun frameWidth(sensorWidth: Float, sensorHeight: Float, focalLength: Fl
     minOf(sensorWidth, sensorHeight * 16f / 9f) / focalLength
 
 /**
- * Runs the main and ultrawide lenses together. CameraX can't do this with two rear lenses, so this
+ * Records the main lens while showing the ultrawide. CameraX can't use two rear lenses at once, so this
  * talks to Camera2 directly: one logical camera is opened and each output is pinned to a physical lens.
  *
  * Use once: [open], any number of takes, then [close]. Listener calls arrive on the main thread.
@@ -62,6 +68,8 @@ internal class LarpCamera(
 ) {
     data class Ready(
         val plan: LarpPlan,
+        /** Whether the ultrawide view stays live during a take. */
+        val liveUltrawide: Boolean,
         /** Main lens framing as a fraction of the ultrawide's, at 1x. */
         val mainFraction: Float,
         val hasFlash: Boolean,
@@ -73,7 +81,7 @@ internal class LarpCamera(
         fun onReady(ready: Ready)
         fun onRecording(durationNanos: Long, audioLevel: Float, bytes: Long)
         /** @param cameraFps rate the camera itself ran at, to tell a slow camera from a slow encoder. */
-        fun onRecorded(result: DualResult, plan: LarpPlan, cameraFps: Float)
+        fun onRecorded(result: TakeResult, plan: LarpPlan, cameraFps: Float)
         /** LARP can't go on. The receiver should [close] this. */
         fun onFailed(message: String)
     }
@@ -101,7 +109,7 @@ internal class LarpCamera(
     private var closingDevice: CameraDevice? = null
     private var opening = false
     private var session: CameraCaptureSession? = null
-    private var recorder: DualRecorder? = null
+    private var recorder: LarpRecorder? = null
     private var renderer: CropRenderer? = null
     private var planIndex = 0
     private var recording = false
@@ -109,8 +117,7 @@ internal class LarpCamera(
 
     /** Running both lenses briefly before the first take, to see whether they really reach the plan's rate. */
     private var probing = false
-    /** Ask for the ultrawide on every other frame only. Right at 60 fps, wrong if the cameras fall to 30. */
-    private var alternate = true
+    private var wideView = WideView.FULL
     private var stopping = false
     private var closing = false
     private var failed = false
@@ -181,8 +188,7 @@ internal class LarpCamera(
         }
         val rates = chars[CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES].orEmpty()
         val plans = LarpPlan.LADDER.filter {
-            Range(it.mainFps, it.mainFps) in rates &&
-                supports(main.first, it.main, it.mainFps) && supports(ultrawide.first, it.ultrawide, it.ultrawideFps)
+            Range(it.fps, it.fps) in rates && supports(main.first, it.res, it.fps)
         }
         if (plans.isEmpty()) return null
         Log.i(TAG, "LARP on camera $id: main ${main.first}, ultrawide ${ultrawide.first}, fraction $fraction, plans $plans")
@@ -262,17 +268,13 @@ internal class LarpCamera(
                 continue
             }
             try {
-                val rec = DualRecorder(
-                    context,
-                    FeedSpec(plan.main.toSize(), plan.mainFps, maxBitrate(plan.main, plan.mainFps)),
-                    FeedSpec(plan.ultrawide.toSize(), plan.ultrawideFps, maxBitrate(plan.ultrawide, plan.ultrawideFps)),
-                )
+                val size = Size(plan.res.width, plan.res.height)
+                val rec = LarpRecorder(context, FeedSpec(size, plan.fps, targetBitrate(plan.res, Bitrate.MAX, plan.fps)!!))
                 recorder = rec
-                val crop = CropRenderer(plan.main.toSize(), rec.mainSurface).also { it.zoom = zoom }
+                val crop = CropRenderer(size, rec.surface).also { it.zoom = zoom }
                 renderer = crop
                 val outputs = listOf(
                     OutputConfiguration(previewSurface).apply { setPhysicalCameraId(rig.ultrawide) },
-                    OutputConfiguration(rec.ultrawideSurface).apply { setPhysicalCameraId(rig.ultrawide) },
                     OutputConfiguration(crop.input).apply { setPhysicalCameraId(rig.main) },
                 )
                 val config = SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outputs, executor, sessionCallback(gen, plan))
@@ -294,7 +296,7 @@ internal class LarpCamera(
             releaseOutputs()
             planIndex++
         }
-        fail("This phone can't record from the main and ultrawide cameras at the same time")
+        fail("This phone can't use the main and ultrawide cameras at the same time")
     }
 
     private fun sessionCallback(gen: Int, plan: LarpPlan) = object : CameraCaptureSession.StateCallback() {
@@ -302,7 +304,9 @@ internal class LarpCamera(
             if (gen != generation || closing) return
             session = s
             try {
-                if (plan.mainFps > 30 && plan !in proven) return probe(gen, plan)
+                val known = proven[plan]
+                if (plan.fps > 30 && known == null) return probe(gen, plan, WideView.FULL)
+                wideView = known ?: WideView.FULL
                 updateRequest(announce = true)
             } catch (e: Exception) {
                 Log.w(TAG, "LARP preview failed", e)
@@ -320,26 +324,36 @@ internal class LarpCamera(
         }
     }
 
-    /** Phones can accept 60 fps from two lenses and then quietly run at 30. Better to find out before a take. */
-    private fun probe(gen: Int, plan: LarpPlan) {
+    /**
+     * Phones can accept 60 fps from two lenses and then quietly run at 30. Better to find out before a take,
+     * so this briefly runs the cameras as a take would, asking less of the ultrawide until they keep up.
+     */
+    private fun probe(gen: Int, plan: LarpPlan, view: WideView) {
         probing = true
-        cameraRate = RateMeter()
+        wideView = view
+        cameraRate = RateMeter(skipUs = 600_000)
         updateRequest()
         handler.postDelayed({
             if (gen != generation || closing || !probing) return@postDelayed
-            probing = false
             val fps = cameraRate.fps()
-            Log.i(TAG, "LARP probe of $plan ran at $fps fps")
-            if (fps >= plan.mainFps * 0.9f) {
-                proven += plan
-                runCatching { updateRequest(announce = true) }.onFailure { fail("Couldn't start LARP: ${it.message}") }
-                queuedStart?.also { queuedStart = null }?.invoke()
-            } else {
-                // The ultrawide was only feeding the small viewfinder, so a lower ultrawide resolution won't help.
-                tooFast += LarpPlan.LADDER.filter { it.mainFps >= plan.mainFps }
-                rebuild()
+            Log.i(TAG, "LARP probe of $plan with ultrawide view $view ran at $fps fps")
+            val next = WideView.entries.getOrNull(view.ordinal + 1)
+            try {
+                if (fps >= plan.fps * 0.9f) {
+                    probing = false
+                    proven[plan] = view
+                    updateRequest(announce = true)
+                    queuedStart?.also { queuedStart = null }?.invoke()
+                } else if (next != null) {
+                    probe(gen, plan, next)
+                } else {
+                    tooFast += plan
+                    rebuild()
+                }
+            } catch (e: Exception) {
+                fail("Couldn't start LARP: ${e.message}")
             }
-        }, 2500)
+        }, 1600)
     }
 
     /** Replaces the session, moving down to a slower plan if this one turned out too fast. */
@@ -354,7 +368,7 @@ internal class LarpCamera(
         val c = rig.chars
         fun supported(key: CameraCharacteristics.Key<IntArray>) = c[key]?.toSet().orEmpty()
         return camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
-            set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(plan.mainFps, plan.mainFps))
+            set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(plan.fps, plan.fps))
             if (CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO in supported(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)) {
                 set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
             }
@@ -384,27 +398,28 @@ internal class LarpCamera(
         val plan = rig.plans[planIndex]
         val gen = generation
         val takingFrames = recording && !stopping
-        fun frame(withUltrawide: Boolean) = request(camera, plan).apply {
-            addTarget(previewSurface)
-            if (takingFrames || probing) renderer?.let { addTarget(it.input) }
-            if (takingFrames && withUltrawide) {
-                recorder?.let { addTarget(it.ultrawideSurface) }
-            }
+        val running = takingFrames || probing
+        fun frame(wide: Boolean, main: Boolean) = request(camera, plan).apply {
+            if (wide) addTarget(previewSurface)
+            if (main) renderer?.let { addTarget(it.input) }
         }.build()
-        // Both lenses share one capture rate, so at 60 only every other frame asks for the 4K ultrawide picture.
-        // That gives a 30 fps file without the phone processing 4K frames nobody wants. The small preview
-        // stays in every frame so that lens never stops.
-        val frames = if (takingFrames && alternate && plan.mainFps == plan.ultrawideFps * 2) listOf(frame(true), frame(false)) else listOf(frame(true))
+        val frames = when {
+            !running -> listOf(frame(wide = true, main = false))
+            wideView == WideView.FULL -> listOf(frame(wide = true, main = true))
+            wideView == WideView.HALF -> listOf(frame(wide = true, main = true), frame(wide = false, main = true))
+            else -> listOf(frame(wide = false, main = true))
+        }
         var announced = !announce
         s.setRepeatingBurst(frames, object : CameraCaptureSession.CaptureCallback() {
             override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
-                if ((takingFrames || probing) && gen == generation) result[CaptureResult.SENSOR_TIMESTAMP]?.let { cameraRate.add(it / 1000) }
+                if (running && gen == generation) result[CaptureResult.SENSOR_TIMESTAMP]?.let { cameraRate.add(it / 1000) }
                 if (announced || gen != generation) return
                 announced = true
                 val c = rig.chars
                 val range = c[CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE] ?: Range(0, 0)
                 val ready = Ready(
                     plan = plan,
+                    liveUltrawide = wideView != WideView.OFF,
                     mainFraction = rig.mainFraction,
                     hasFlash = c[CameraCharacteristics.FLASH_INFO_AVAILABLE] == true,
                     exposureRange = range.lower..range.upper,
@@ -414,10 +429,6 @@ internal class LarpCamera(
             }
         }, handler)
     }
-
-    private fun VideoResolution.toSize() = Size(width, height)
-
-    private fun maxBitrate(res: VideoResolution, fps: Int) = targetBitrate(res, Bitrate.MAX, fps)!!
 
     // ---------------------------------------------------------------- live controls
 
@@ -436,6 +447,11 @@ internal class LarpCamera(
         runCatching { updateRequest() }
     }
 
+    /** While the ultrawide is off for a take, shows the main camera here instead. */
+    fun setMainView(surface: Surface?, size: Size) = handler.post {
+        renderer?.setView(surface, size, rig.chars[CameraCharacteristics.SENSOR_ORIENTATION] ?: 90)
+    }
+
     // ---------------------------------------------------------------- recording
 
     /** @param rotation how the phone is held, as a Surface.ROTATION_* value. */
@@ -452,9 +468,7 @@ internal class LarpCamera(
         }
         recording = true
         stopping = false
-        alternate = true
         cameraRate = RateMeter()
-        val rate = cameraRate
         val plan = rig.plans[planIndex]
         val sensor = rig.chars[CameraCharacteristics.SENSOR_ORIENTATION] ?: 90
         notify { onRecording(0, 0f, 0) }
@@ -463,18 +477,9 @@ internal class LarpCamera(
             onProgress = { d, a, b -> notify { onRecording(d, a, b) } },
             onFinished = { result -> handler.post { finishTake(result, plan) } },
         )
-        if (plan.mainFps > 30) {
-            // If the cameras slow to 30 after all, skipping frames would leave the ultrawide with only 15.
-            handler.postDelayed({
-                if (rate === cameraRate && recording && !stopping && rate.fps() < 45f) {
-                    alternate = false
-                    runCatching { updateRequest() }
-                }
-            }, 2000)
-        }
         renderer?.encoding = true
         runCatching { updateRequest() }.onFailure {
-            Log.e(TAG, "Couldn't start LARP feeds", it)
+            Log.e(TAG, "Couldn't start the LARP take", it)
             rec.stop()
         }
     }
@@ -490,13 +495,17 @@ internal class LarpCamera(
         handler.postDelayed({ renderer?.finish { rec?.stop() } ?: rec?.stop() }, 120)
     }
 
-    private fun finishTake(result: DualResult, plan: LarpPlan) {
+    private fun finishTake(result: TakeResult, plan: LarpPlan) {
         recording = false
         stopping = false
         val cameraFps = cameraRate.fps()
-        Log.i(TAG, "LARP take: camera $cameraFps fps, main ${result.mainFps}, ultrawide ${result.ultrawideFps}, plan $plan")
+        Log.i(TAG, "LARP take: camera $cameraFps fps, file ${result.fps}, plan $plan, ultrawide view $wideView")
         notify { onRecorded(result, plan, cameraFps) }
-        if (plan.mainFps > 30 && cameraRate.settled && cameraFps < plan.mainFps * 0.9f) tooFast += plan
+        if (plan.fps > 30 && cameraRate.settled && cameraFps < plan.fps * 0.9f) {
+            // The check was too optimistic, so ask less of the ultrawide next time.
+            val next = WideView.entries.getOrNull(wideView.ordinal + 1)
+            if (next != null) proven[plan] = next else tooFast += plan
+        }
         // Encoders are good for one take, so the session needs new ones.
         if (!closing && !failed) return rebuild()
         session?.close()
@@ -546,7 +555,7 @@ internal class LarpCamera(
 
     private companion object {
         /** What earlier sessions learned about this phone, kept until the app is closed. */
-        val proven: MutableSet<LarpPlan> = ConcurrentHashMap.newKeySet()
+        val proven = ConcurrentHashMap<LarpPlan, WideView>()
         val tooFast: MutableSet<LarpPlan> = ConcurrentHashMap.newKeySet()
     }
 }

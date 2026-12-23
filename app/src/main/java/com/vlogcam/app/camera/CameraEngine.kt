@@ -18,6 +18,7 @@ import android.os.Looper
 import android.provider.MediaStore
 import android.util.Log
 import android.util.Range
+import android.util.Size
 import android.view.Surface
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.Camera2Interop
@@ -693,7 +694,7 @@ class CameraEngine(private val context: Context) {
         val st = _state.value
         val target = ratio.coerceIn(st.minZoom, st.maxZoom)
         if (st.larp != null) {
-            // Zooms the main camera's picture only; the ultrawide always records everything it sees.
+            // Zooms the main camera's picture only; the ultrawide view always shows everything it sees.
             larpCamera?.setZoom(target)
             _state.update { it.copy(zoomRatio = target) }
         } else {
@@ -775,7 +776,7 @@ class CameraEngine(private val context: Context) {
 
     fun dismissNotice() = _state.update { it.copy(notice = null) }
 
-    // ---------------------------------------------------------------- LARP (main + ultrawide together)
+    // ---------------------------------------------------------------- LARP (record the main camera, watch the ultrawide)
 
     /** Turns LARP mode on or off. Recording still waits for the shutter. */
     fun toggleLarp() {
@@ -821,6 +822,11 @@ class CameraEngine(private val context: Context) {
     fun detachLarpPreview() {
         larpSurface = null
         restartLarp()
+    }
+
+    /** Where to show the main camera during a take when the ultrawide can't stay on. Null when that view goes away. */
+    fun setLarpMainView(surface: Surface?, size: Size) {
+        larpCamera?.setMainView(surface, size)
     }
 
     /** Closes the cameras; they come straight back if LARP is still on and its viewfinder is on screen. */
@@ -881,18 +887,21 @@ class CameraEngine(private val context: Context) {
                 it.copy(
                     larp = it.larp?.copy(
                         ready = true,
-                        mainLabel = plan.mainLabel,
-                        ultrawideLabel = plan.ultrawideLabel,
+                        mainLabel = plan.label,
+                        liveUltrawide = ready.liveUltrawide,
                         mainFraction = ready.mainFraction,
                         hasFlash = ready.hasFlash,
                     ),
-                    activeConfig = "${plan.mainLabel} + ${plan.ultrawideLabel}",
+                    activeConfig = "${plan.res.label} · ${plan.fps}",
                     exposureRange = ready.exposureRange,
                     exposureStep = ready.exposureStep,
-                    notice = if (plan != asked && !wasReady) {
-                        "This phone can't run ${asked.mainLabel} + ${asked.ultrawideLabel} together – " +
-                            "using main ${plan.mainLabel} + ultrawide ${plan.ultrawideLabel}"
-                    } else it.notice,
+                    notice = when {
+                        wasReady -> it.notice
+                        plan != asked -> "This phone can't record ${asked.label} in LARP – using ${plan.label}"
+                        !ready.liveUltrawide ->
+                            "The ultrawide slows this phone below 60 fps, so you'll see the main camera while recording"
+                        else -> it.notice
+                    },
                 )
             }
         }
@@ -900,23 +909,17 @@ class CameraEngine(private val context: Context) {
         override fun onRecording(durationNanos: Long, audioLevel: Float, bytes: Long) =
             _state.update { it.copy(recording = RecordingState.Active(durationNanos, false, audioLevel, bytes)) }
 
-        override fun onRecorded(result: DualResult, plan: LarpPlan, cameraFps: Float) {
-            fun slow(name: String, got: Float, wanted: Int) =
-                if (got < wanted * 0.9f) "$name reached %.0f of %d fps".format(Locale.US, got, wanted) else null
-            val shortfall = listOfNotNull(
-                slow("main", result.mainFps, plan.mainFps),
-                slow("ultrawide", result.ultrawideFps, plan.ultrawideFps),
-            )
+        override fun onRecorded(result: TakeResult, plan: LarpPlan, cameraFps: Float) {
             _state.update {
                 it.copy(
                     recording = RecordingState.Idle,
-                    lastMediaUri = result.mainUri ?: it.lastMediaUri,
-                    captureCount = it.captureCount + if (result.mainUri != null) 1 else 0,
+                    lastMediaUri = result.uri ?: it.lastMediaUri,
+                    captureCount = it.captureCount + if (result.uri != null) 1 else 0,
                     notice = when {
                         result.error != null -> "Recording problem: ${result.error}"
-                        shortfall.isNotEmpty() -> "Saved, but ${shortfall.joinToString(", ")}. " +
-                            if (cameraFps < plan.mainFps * 0.9f) "The cameras only ran at %.0f fps together, so the next take will use a slower setting.".format(Locale.US, cameraFps)
-                            else "The cameras ran at %.0f fps, but encoding fell behind.".format(Locale.US, cameraFps)
+                        result.fps < plan.fps * 0.9f -> "Saved, but at %.0f of %d fps. ".format(Locale.US, result.fps, plan.fps) +
+                            if (cameraFps < plan.fps * 0.9f) "The camera only ran at %.0f fps, so the next take will ask less of it.".format(Locale.US, cameraFps)
+                            else "The camera ran at %.0f fps, but encoding fell behind.".format(Locale.US, cameraFps)
                         else -> it.notice
                     },
                 )

@@ -57,12 +57,13 @@ sealed interface RecordingState {
     ) : RecordingState
 }
 
-/** Present while LARP mode is on: main and ultrawide recorded together. */
+/** Present while LARP mode is on: recording the main camera with an ultrawide viewfinder. */
 data class LarpState(
     /** False until the cameras are running. */
     val ready: Boolean = false,
     val mainLabel: String = "",
-    val ultrawideLabel: String = "",
+    /** False if the phone can't keep the ultrawide running during a take. */
+    val liveUltrawide: Boolean = true,
     /** How much of the ultrawide's width the main camera covers at 1x. */
     val mainFraction: Float = 0.5f,
     val hasFlash: Boolean = false,
@@ -98,7 +99,7 @@ data class EngineState(
 ) {
     val isRecording: Boolean get() = recording is RecordingState.Active
     val allLenses: List<Lens> get() = backLenses + frontLenses
-    /** Zoom buttons that make sense for the main camera while the ultrawide records alongside it. */
+    /** Zoom buttons that make sense for the main camera while the ultrawide is the viewfinder. */
     val larpLenses: List<Lens> get() = backLenses.filter { it.equivalentZoom == it.zoomRatio && it.zoomRatio >= 1f }
     val activeLens: Lens? get() = allLenses.firstOrNull { it.key == activeLensKey }
 }
