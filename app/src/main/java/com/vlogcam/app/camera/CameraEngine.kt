@@ -13,6 +13,8 @@ import android.hardware.camera2.CaptureRequest
 import android.media.MediaActionSound
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import android.util.Log
 import android.util.Range
@@ -23,6 +25,7 @@ import androidx.camera.core.AspectRatio
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraInfo
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.CameraState
 import androidx.camera.core.DynamicRange
 import androidx.camera.core.ExtendableBuilder
 import androidx.camera.core.FocusMeteringAction
@@ -49,6 +52,8 @@ import androidx.camera.video.VideoRecordEvent
 import androidx.concurrent.futures.await
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LiveData
+import androidx.lifecycle.Observer
 import com.vlogcam.app.data.Bitrate
 import com.vlogcam.app.data.CaptureMode
 import com.vlogcam.app.data.FlashMode
@@ -72,7 +77,43 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
 private const val TAG = "VlogCam"
-private const val ALBUM = "DCIM/VlogCam"
+internal const val ALBUM = "DCIM/VlogCam"
+
+/** Noise reduction and edge modes for a preset, or null where the phone's default should stand. */
+internal fun processingModes(processing: Processing, still: Boolean, nr: Set<Int>, edge: Set<Int>): Pair<Int?, Int?> {
+    fun pick(avail: Set<Int>, vararg prefs: Int): Int? = prefs.firstOrNull { it in avail }
+    return when (processing) {
+        // Leave video/preview to Google's tuned defaults; ask for the best still pipeline.
+        Processing.PIXEL -> if (still) {
+            pick(nr, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY) to pick(edge, CameraMetadata.EDGE_MODE_HIGH_QUALITY)
+        } else null to null
+        Processing.NATURAL -> pick(
+            nr, CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL, CameraMetadata.NOISE_REDUCTION_MODE_FAST,
+        ) to pick(edge, CameraMetadata.EDGE_MODE_OFF, CameraMetadata.EDGE_MODE_FAST)
+        Processing.OFF -> pick(
+            nr, CameraMetadata.NOISE_REDUCTION_MODE_OFF, CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL, CameraMetadata.NOISE_REDUCTION_MODE_FAST,
+        ) to pick(edge, CameraMetadata.EDGE_MODE_OFF, CameraMetadata.EDGE_MODE_FAST)
+    }
+}
+
+/** Bits per second to ask an encoder for, or null for the phone's default. */
+internal fun targetBitrate(res: VideoResolution, bitrate: Bitrate, fps: Int): Int? {
+    val base30 = when (bitrate) {
+        Bitrate.STANDARD -> return null
+        Bitrate.HIGH -> when (res) {
+            VideoResolution.UHD -> 80
+            VideoResolution.FHD -> 30
+            VideoResolution.HD -> 15
+        }
+        Bitrate.MAX -> when (res) {
+            VideoResolution.UHD -> 150
+            VideoResolution.FHD -> 50
+            VideoResolution.HD -> 25
+        }
+    }
+    val mbps = (base30 * fps / 30.0).coerceAtMost(200.0)
+    return (mbps * 1_000_000).toInt()
+}
 
 /**
  * Owns CameraX: picks lenses, binds the right use cases for the chosen mode and settings,
@@ -102,6 +143,14 @@ class CameraEngine(private val context: Context) {
     private var lastBackLensKey: String? = null
     private var rotation = Surface.ROTATION_0
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var larpCamera: LarpCamera? = null
+    private var larpClosing = false
+    private var larpSurface: Surface? = null
+    private var cameraXClosing: LiveData<CameraState>? = null
+    /** Shown after the next bind, which would otherwise clear it. */
+    private var carriedNotice: String? = null
+
     // ---------------------------------------------------------------- lifecycle
 
     suspend fun start(lifecycleOwner: LifecycleOwner, initial: VlogSettings) {
@@ -126,6 +175,8 @@ class CameraEngine(private val context: Context) {
     fun release() {
         recording?.stop()
         recording = null
+        _state.update { it.copy(larp = null) }
+        larpCamera?.close { }
         provider?.unbindAll()
         sound.release()
     }
@@ -291,20 +342,8 @@ class CameraEngine(private val context: Context) {
         val c2 = Camera2CameraInfo.from(info)
         val nr = c2.getCameraCharacteristic(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES).orEmptySet()
         val edge = c2.getCameraCharacteristic(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES).orEmptySet()
-        fun pick(avail: Set<Int>, vararg prefs: Int): Int? = prefs.firstOrNull { it in avail }
 
-        val (nrMode, edgeMode) = when (settings.processing) {
-            // Leave video/preview to Google's tuned defaults; ask for the best still pipeline.
-            Processing.PIXEL -> if (still) {
-                pick(nr, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY) to pick(edge, CameraMetadata.EDGE_MODE_HIGH_QUALITY)
-            } else null to null
-            Processing.NATURAL -> pick(
-                nr, CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL, CameraMetadata.NOISE_REDUCTION_MODE_FAST,
-            ) to pick(edge, CameraMetadata.EDGE_MODE_OFF, CameraMetadata.EDGE_MODE_FAST)
-            Processing.OFF -> pick(
-                nr, CameraMetadata.NOISE_REDUCTION_MODE_OFF, CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL, CameraMetadata.NOISE_REDUCTION_MODE_FAST,
-            ) to pick(edge, CameraMetadata.EDGE_MODE_OFF, CameraMetadata.EDGE_MODE_FAST)
-        }
+        val (nrMode, edgeMode) = processingModes(settings.processing, still, nr, edge)
         nrMode?.let { ext.setCaptureRequestOption(CaptureRequest.NOISE_REDUCTION_MODE, it) }
         edgeMode?.let { ext.setCaptureRequestOption(CaptureRequest.EDGE_MODE, it) }
 
@@ -342,7 +381,7 @@ class CameraEngine(private val context: Context) {
         val p = provider ?: return
         val lifecycleOwner = owner ?: return
         val sp = surfaceProvider ?: return
-        if (recording != null) return
+        if (recording != null || _state.value.larp != null || larpCamera != null) return
         val lens = currentLens ?: run {
             _state.update { it.copy(error = "No camera found on this device") }
             return
@@ -361,6 +400,7 @@ class CameraEngine(private val context: Context) {
                 CaptureMode.PHOTO -> bindPhoto(p, lifecycleOwner, sp, lens, caps)
             }
             camera = cam
+            val carried = carriedNotice.also { carriedNotice = null }
             cam.cameraControl.setZoomRatio(lens.zoomRatio)
             cam.cameraInfo.zoomState.observe(lifecycleOwner) { z ->
                 _state.update { it.copy(zoomRatio = z.zoomRatio, minZoom = z.minZoomRatio, maxZoom = z.maxZoomRatio) }
@@ -371,7 +411,7 @@ class CameraEngine(private val context: Context) {
                     capabilities = caps,
                     activeLensKey = lens.key,
                     activeConfig = summary,
-                    notice = notice,
+                    notice = carried ?: notice,
                     error = null,
                     exposureIndex = exp.exposureCompensationIndex,
                     exposureRange = exp.exposureCompensationRange.lower..exp.exposureCompensationRange.upper,
@@ -388,28 +428,8 @@ class CameraEngine(private val context: Context) {
         }
     }
 
-    private fun bitrateFor(plan: VideoPlan): Int? {
-        val base30 = when (plan.res) {
-            VideoResolution.UHD -> when (settings.bitrate) {
-                Bitrate.STANDARD -> return null
-                Bitrate.HIGH -> 80
-                Bitrate.MAX -> 150
-            }
-            VideoResolution.FHD -> when (settings.bitrate) {
-                Bitrate.STANDARD -> return null
-                Bitrate.HIGH -> 30
-                Bitrate.MAX -> 50
-            }
-            VideoResolution.HD -> when (settings.bitrate) {
-                Bitrate.STANDARD -> return null
-                Bitrate.HIGH -> 15
-                Bitrate.MAX -> 25
-            }
-        }
-        val mbps = (base30 * plan.fps.fps / 30.0).coerceAtMost(200.0)
-        // CameraX clamps this to whatever range the hardware encoder supports.
-        return (mbps * 1_000_000).toInt()
-    }
+    // CameraX clamps this to whatever range the hardware encoder supports.
+    private fun bitrateFor(plan: VideoPlan): Int? = targetBitrate(plan.res, settings.bitrate, plan.fps.fps)
 
     private fun pickResolution(wanted: VideoResolution, supported: Set<VideoResolution>): VideoResolution {
         if (supported.isEmpty() || wanted in supported) return wanted
@@ -629,16 +649,20 @@ class CameraEngine(private val context: Context) {
         val old = settings
         settings = new
         val displayOnly = old.copy(showGrid = new.showGrid, showLevel = new.showLevel) == new
-        if (!displayOnly) bind()
+        if (displayOnly) return
+        if (_state.value.larp == null) bind()
+        else if (old.processing != new.processing || old.opticalStabilization != new.opticalStabilization) restartLarp()
     }
 
     fun setMode(mode: CaptureMode) {
-        if (_state.value.mode == mode || recording != null) return
-        _state.update { it.copy(mode = mode, notice = null) }
-        bind()
+        if (_state.value.mode == mode || _state.value.isRecording || recording != null) return
+        val wasLarp = _state.value.larp != null
+        _state.update { it.copy(mode = mode, notice = null, larp = null) }
+        if (wasLarp) leaveLarp() else bind()
     }
 
     fun selectLens(lens: Lens) {
+        if (_state.value.larp != null) return setZoom(lens.zoomRatio)
         val cur = currentLens
         if (lens.facing != CameraSelector.LENS_FACING_FRONT) lastBackLensKey = lens.key
         if (cur != null && cur.cameraId == lens.cameraId && camera != null) {
@@ -655,6 +679,7 @@ class CameraEngine(private val context: Context) {
 
     fun flipCamera() {
         val st = _state.value
+        if (st.larp != null) return
         val isFront = st.activeLens?.facing == CameraSelector.LENS_FACING_FRONT
         val target = if (isFront) {
             st.backLenses.firstOrNull { it.key == lastBackLensKey } ?: st.backLenses.firstOrNull { it.equivalentZoom == 1f } ?: st.backLenses.firstOrNull()
@@ -666,7 +691,14 @@ class CameraEngine(private val context: Context) {
 
     fun setZoom(ratio: Float) {
         val st = _state.value
-        camera?.cameraControl?.setZoomRatio(ratio.coerceIn(st.minZoom, st.maxZoom))
+        val target = ratio.coerceIn(st.minZoom, st.maxZoom)
+        if (st.larp != null) {
+            // Zooms the main camera's picture only; the ultrawide always records everything it sees.
+            larpCamera?.setZoom(target)
+            _state.update { it.copy(zoomRatio = target) }
+        } else {
+            camera?.cameraControl?.setZoomRatio(target)
+        }
     }
 
     fun pinchZoom(scale: Float) = setZoom(_state.value.zoomRatio * scale)
@@ -690,16 +722,18 @@ class CameraEngine(private val context: Context) {
     }
 
     fun setExposure(index: Int) {
-        val cam = camera ?: return
         val clamped = index.coerceIn(_state.value.exposureRange)
-        cam.cameraControl.setExposureCompensationIndex(clamped)
+        val larp = larpCamera
+        if (larp != null) larp.setExposure(clamped)
+        else (camera ?: return).cameraControl.setExposureCompensationIndex(clamped)
         _state.update { it.copy(exposureIndex = clamped) }
     }
 
     fun toggleTorch() {
-        val cam = camera ?: return
         val on = !_state.value.torchOn
-        cam.cameraControl.enableTorch(on)
+        val larp = larpCamera
+        if (larp != null) larp.setTorch(on)
+        else (camera ?: return).cameraControl.enableTorch(on)
         _state.update { it.copy(torchOn = on) }
     }
 
@@ -741,9 +775,171 @@ class CameraEngine(private val context: Context) {
 
     fun dismissNotice() = _state.update { it.copy(notice = null) }
 
+    // ---------------------------------------------------------------- LARP (main + ultrawide together)
+
+    /** Turns LARP mode on or off. Recording still waits for the shutter. */
+    fun toggleLarp() {
+        if (_state.value.isRecording || provider == null) return
+        if (_state.value.larp != null) {
+            _state.update { it.copy(larp = null) }
+            leaveLarp()
+            return
+        }
+        // CameraX and LARP can't hold the camera at the same time.
+        owner?.let { camera?.cameraInfo?.zoomState?.removeObservers(it) }
+        cameraXClosing = camera?.cameraInfo?.cameraState
+        provider?.unbindAll()
+        camera = null
+        videoCapture = null
+        imageCapture = null
+        _state.update {
+            it.copy(
+                larp = LarpState(),
+                mode = CaptureMode.VIDEO,
+                notice = null,
+                error = null,
+                activeConfig = "",
+                zoomRatio = 1f,
+                minZoom = 1f,
+                maxZoom = _state.value.larpLenses.maxOfOrNull { l -> zoomRange(l.cameraInfo).second } ?: 1f,
+                exposureIndex = 0,
+                exposureRange = 0..0,
+                torchOn = false,
+                night = false,
+                aeAfLocked = false,
+            )
+        }
+    }
+
+    /** The ultrawide viewfinder is on screen (again) at the size LARP wants. */
+    fun attachLarpPreview(surface: Surface) {
+        larpSurface = surface
+        openLarp()
+    }
+
+    /** Its surface is going away, either because LARP was turned off or the app went to the background. */
+    fun detachLarpPreview() {
+        larpSurface = null
+        restartLarp()
+    }
+
+    /** Closes the cameras; they come straight back if LARP is still on and its viewfinder is on screen. */
+    private fun restartLarp() {
+        _state.update { it.copy(larp = it.larp?.copy(ready = false), torchOn = false, exposureIndex = 0) }
+        closeLarp()
+    }
+
+    private fun openLarp() {
+        val surface = larpSurface ?: return
+        whenCameraXClosed {
+            if (_state.value.larp == null || larpSurface !== surface || larpCamera != null) return@whenCameraXClosed
+            larpCamera = LarpCamera(context, mainExecutor, larpListener).also {
+                it.open(surface, _state.value.larpLenses.firstOrNull()?.cameraId, settings.processing, settings.opticalStabilization, _state.value.zoomRatio)
+            }
+        }
+    }
+
+    /** Runs [block] once CameraX has let go of the camera, or after two seconds if it never says so. */
+    private fun whenCameraXClosed(block: () -> Unit) {
+        val live = cameraXClosing ?: return block()
+        cameraXClosing = null
+        var done = false
+        lateinit var observer: Observer<CameraState>
+        fun finish() {
+            if (done) return
+            done = true
+            live.removeObserver(observer)
+            block()
+        }
+        observer = Observer { if (it.type == CameraState.Type.CLOSED) finish() }
+        mainHandler.postDelayed({ finish() }, 2000)
+        live.observeForever(observer)
+    }
+
+    private fun closeLarp() {
+        val cam = larpCamera ?: return
+        if (larpClosing) return
+        larpClosing = true
+        cam.close {
+            larpCamera = null
+            larpClosing = false
+            // Whatever the user did while it was closing decides what opens next.
+            if (_state.value.larp != null) openLarp() else bind()
+        }
+    }
+
+    private fun leaveLarp() {
+        if (larpCamera == null) bind() else closeLarp()
+    }
+
+    private val larpListener = object : LarpCamera.Listener {
+        override fun onReady(ready: LarpCamera.Ready) {
+            val plan = ready.plan
+            val asked = LarpPlan.LADDER.first()
+            _state.update {
+                val wasReady = it.larp?.ready == true
+                it.copy(
+                    larp = it.larp?.copy(
+                        ready = true,
+                        mainLabel = plan.mainLabel,
+                        ultrawideLabel = plan.ultrawideLabel,
+                        mainFraction = ready.mainFraction,
+                        hasFlash = ready.hasFlash,
+                    ),
+                    activeConfig = "${plan.mainLabel} + ${plan.ultrawideLabel}",
+                    exposureRange = ready.exposureRange,
+                    exposureStep = ready.exposureStep,
+                    notice = if (plan != asked && !wasReady) {
+                        "This phone can't run ${asked.mainLabel} + ${asked.ultrawideLabel} together – " +
+                            "using main ${plan.mainLabel} + ultrawide ${plan.ultrawideLabel}"
+                    } else it.notice,
+                )
+            }
+        }
+
+        override fun onRecording(durationNanos: Long, audioLevel: Float, bytes: Long) =
+            _state.update { it.copy(recording = RecordingState.Active(durationNanos, false, audioLevel, bytes)) }
+
+        override fun onRecorded(result: DualResult, plan: LarpPlan) {
+            fun slow(name: String, got: Float, wanted: Int) =
+                if (got < wanted * 0.9f) "$name reached %.0f of %d fps".format(Locale.US, got, wanted) else null
+            val shortfall = listOfNotNull(
+                slow("main", result.mainFps, plan.mainFps),
+                slow("ultrawide", result.ultrawideFps, plan.ultrawideFps),
+            )
+            _state.update {
+                it.copy(
+                    recording = RecordingState.Idle,
+                    lastMediaUri = result.mainUri ?: it.lastMediaUri,
+                    captureCount = it.captureCount + if (result.mainUri != null) 1 else 0,
+                    notice = when {
+                        result.error != null -> "Recording problem: ${result.error}"
+                        shortfall.isNotEmpty() -> "Saved, but the phone couldn't keep up: ${shortfall.joinToString(", ")}"
+                        else -> it.notice
+                    },
+                )
+            }
+        }
+
+        override fun onFailed(message: String) {
+            carriedNotice = message
+            _state.update { it.copy(larp = null) }
+            leaveLarp()
+        }
+    }
+
     // ---------------------------------------------------------------- capture
 
     fun shutter() {
+        if (_state.value.larp != null) {
+            val cam = larpCamera ?: return
+            if (_state.value.isRecording) {
+                cam.stopRecording()
+            } else if (_state.value.larp?.ready == true) {
+                cam.startRecording("VLOG_${timestamp()}", rotation, settings.recordAudio && micGranted())
+            }
+            return
+        }
         when (_state.value.mode) {
             CaptureMode.VIDEO -> if (recording == null) startRecording() else stopRecording()
             CaptureMode.PHOTO -> takePhoto()
@@ -751,6 +947,9 @@ class CameraEngine(private val context: Context) {
     }
 
     private fun timestamp(): String = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+
+    private fun micGranted() =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
     @SuppressLint("MissingPermission")
     private fun startRecording() {
@@ -765,8 +964,7 @@ class CameraEngine(private val context: Context) {
             .setContentValues(values)
             .build()
         var pending = vc.output.prepareRecording(context, output)
-        val micGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        if (settings.recordAudio && micGranted) pending = pending.withAudioEnabled()
+        if (settings.recordAudio && micGranted()) pending = pending.withAudioEnabled()
 
         if (CameraInfo.mustPlayShutterSound()) sound.play(MediaActionSound.START_VIDEO_RECORDING)
         recording = pending.start(mainExecutor) { event ->

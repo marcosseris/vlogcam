@@ -5,7 +5,7 @@ It aims for the best footage the hardware can give a third‑party app, in dayli
 and lets you switch off Google's image processing.
 
 <p>
-  <img src="docs/camera.png" width="620" alt="Video, recording and photo modes">
+  <img src="docs/camera.png" width="620" alt="Video, LARP, LARP recording and photo modes">
   <img src="docs/settings.png" width="200" alt="Settings">
 </p>
 
@@ -24,9 +24,19 @@ and lets you switch off Google's image processing.
 - Bitrate: Standard (phone default), High (about 80 Mb/s at 4K30) or Max (150–200 Mb/s at 4K).
 - Stabilisation: Off / Standard / **Active** (the strongest EIS mode, also applied to the viewfinder), plus an OIS on/off switch.
 - Night button: turns on Android's low‑light boost for video.
+- **LARP** button (next to the resolution readout): records the main camera at 4K60 and the ultrawide at 4K30 *at the same time*, as two files. See below.
 - Pause and resume, a recording timer, a live mic level meter, and support for USB‑C and Bluetooth mics.
 - If the phone can't combine everything you asked for (for example 4K60 + HDR + Active stabilisation),
   the app falls back step by step and tells you exactly what changed. It never fails silently.
+
+**LARP mode (main + ultrawide together)**
+- Tap **LARP** to turn it on (it goes red), then use the record button as usual. Tap it again to go back.
+- The viewfinder shows the ultrawide with a rectangle around what the main camera is recording. Zooming
+  (pinch or lens buttons) zooms the main camera's file and shrinks the rectangle; the ultrawide always records its full view.
+- Saves `VLOG_…_MAIN.mp4` and `VLOG_…_ULTRAWIDE.mp4` in HEVC at up to 200 and 150 Mb/s, both with the same soundtrack so they line up in an editor.
+  That's about 2.5 GB a minute; long takes are split into parts before 4 GB.
+- If the phone refuses 4K60 + 4K30 together it steps down and says so, and after a take it tells you if either file fell short of its frame rate.
+- SDR only, with no electronic stabilisation, pause or tap to focus. The rectangle is worked out from the lens specs, so very close subjects can sit slightly off.
 
 **Photo**
 - JPEG, **Ultra HDR** JPEG, or **RAW (DNG) + JPEG**.
@@ -47,7 +57,7 @@ These are set directly on every Camera2 capture request, so the Pixel's ISP real
 - Volume keys are the shutter.
 - Tap to focus and meter. Long‑press locks AE/AF.
 - Exposure compensation slider.
-- Rule‑of‑thirds grid, a horizon level that turns gold when straight, and an optional mirrored selfie video.
+- Rule‑of‑thirds grid, a horizon level that lights up when straight, and an optional mirrored selfie video.
 - The UI is locked to portrait but icons rotate with the phone, and footage is saved in the orientation you hold the phone.
 - Everything is saved to `DCIM/VlogCam`. Tap the thumbnail to open the last shot.
 
@@ -75,13 +85,16 @@ Some things only Google's own camera app can do:
   largest size the phone offers.
 - Exactly which combinations of 4K60, HDR and stabilisation the 9a allows depends on the hardware. The
   settings screen dims anything the current lens doesn't support.
+- The same goes for LARP: Android only promises apps two lenses at once at lower resolutions, so whether 4K60 + 4K30 runs is up to the phone.
 
 ## Tech
 
-Kotlin · Jetpack Compose · CameraX 1.5 (Camera2 interop for processing control, CameraX Extensions for Night/HDR) · DataStore.
+Kotlin · Jetpack Compose with Material 3 (wallpaper colours on Android 12+) · CameraX 1.5 (Camera2 interop for processing control, CameraX Extensions for Night/HDR) · DataStore.
 
 Code layout:
 - `camera/CameraEngine.kt`: lens discovery, capability detection, binding with fallbacks, recording and capture.
+- `camera/LarpCamera.kt`: main + ultrawide capture, straight on Camera2 because CameraX can't use two rear lenses at once.
+- `camera/CropRenderer.kt`, `camera/DualRecorder.kt`: the main camera's zoom, and encoding and saving both files.
 - `ui/CameraScreen.kt`: the viewfinder and controls.
 - `ui/SettingsScreen.kt`: the settings page.
 - `data/`: the settings model and its persistence.

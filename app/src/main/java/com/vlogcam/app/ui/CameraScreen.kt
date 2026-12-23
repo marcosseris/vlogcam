@@ -11,6 +11,9 @@ import android.hardware.SensorManager
 import android.net.Uri
 import android.util.Size
 import android.view.HapticFeedbackConstants
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.view.ViewGroup
 import androidx.camera.core.CameraSelector
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
@@ -27,6 +30,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -36,21 +40,23 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -64,14 +70,26 @@ import androidx.compose.material.icons.rounded.FlashOff
 import androidx.compose.material.icons.rounded.FlashOn
 import androidx.compose.material.icons.rounded.FlashlightOff
 import androidx.compose.material.icons.rounded.FlashlightOn
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -91,37 +109,40 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.ClipOp
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.vlogcam.app.camera.CameraEngine
 import com.vlogcam.app.camera.EngineState
+import com.vlogcam.app.camera.LarpState
 import com.vlogcam.app.camera.Lens
 import com.vlogcam.app.camera.RecordingState
 import com.vlogcam.app.data.CaptureMode
 import com.vlogcam.app.data.FlashMode
 import com.vlogcam.app.data.VlogSettings
 import com.vlogcam.app.ui.theme.VlogColors
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 @Composable
 fun CameraScreen(
@@ -146,6 +167,7 @@ fun CameraScreen(
     var focusKey by remember { mutableStateOf(0) }
 
     val iconRotation by animateFloatAsState(uiRotation, tween(300), label = "rot")
+    val larp = state.larp
     val aspect = if (state.mode == CaptureMode.VIDEO) 9f / 16f else 3f / 4f
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
@@ -162,7 +184,18 @@ fun CameraScreen(
                 .aspectRatio(aspect)
                 .clip(RoundedCornerShape(if (state.mode == CaptureMode.PHOTO) 18.dp else 0.dp)),
         ) {
-            AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
+            if (state.larp != null) {
+                LarpPreview(engine, Modifier.fillMaxSize())
+            } else {
+                AndroidView(
+                    factory = {
+                        // The view outlives its time on screen, so detach it from the holder it was last in.
+                        (previewView.parent as? ViewGroup)?.removeView(previewView)
+                        previewView
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
 
             val stateNow by rememberUpdatedState(state)
             Box(
@@ -175,14 +208,16 @@ fun CameraScreen(
                     }
                     .pointerInput(Unit) {
                         detectTapGestures(
-                            onTap = { pos ->
+                            onTap = tap@{ pos ->
+                                if (stateNow.larp != null) return@tap
                                 if (stateNow.aeAfLocked) engine.unlockFocus()
                                 val p = previewView.meteringPointFactory.createPoint(pos.x, pos.y)
                                 engine.focusAt(p, lock = false)
                                 focusPoint = pos
                                 focusKey++
                             },
-                            onLongPress = { pos ->
+                            onLongPress = press@{ pos ->
+                                if (stateNow.larp != null) return@press
                                 view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                                 val p = previewView.meteringPointFactory.createPoint(pos.x, pos.y)
                                 engine.focusAt(p, lock = true)
@@ -193,23 +228,23 @@ fun CameraScreen(
                     },
             )
 
-            if (settings.showGrid) GridOverlay()
+            if (larp != null) LarpOverlay(larp, state.zoomRatio, settings.showGrid) else if (settings.showGrid) GridOverlay()
             if (settings.showLevel) LevelOverlay()
-            focusPoint?.let { FocusRing(it, focusKey, locked = state.aeAfLocked) }
+            if (larp == null) focusPoint?.let { FocusRing(it, focusKey, locked = state.aeAfLocked) }
             ShutterFlash(state.captureCount, state.mode)
 
             if (state.aeAfLocked) {
-                Text(
-                    "AE/AF LOCK",
-                    color = Color(0xFF231700), fontSize = 11.sp, fontWeight = FontWeight.Bold,
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .padding(top = 72.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(VlogColors.Accent)
-                        .clickable { engine.unlockFocus() }
-                        .padding(horizontal = 8.dp, vertical = 3.dp),
-                )
+                Surface(
+                    onClick = engine::unlockFocus,
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.align(Alignment.TopCenter).padding(top = 72.dp),
+                ) {
+                    Text(
+                        "AE/AF lock", style = MaterialTheme.typography.labelMedium,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    )
+                }
             }
         }
 
@@ -223,19 +258,29 @@ fun CameraScreen(
                 .padding(horizontal = 12.dp, vertical = 8.dp),
         ) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.width(96.dp)) {
-                    if (!state.isRecording) {
-                        RoundIcon(Icons.Rounded.Settings, "Settings", iconRotation, onClick = onOpenSettings)
-                    }
+                if (!state.isRecording) {
+                    RoundIcon(Icons.Rounded.Settings, "Settings", iconRotation, onClick = onOpenSettings)
+                } else {
+                    Spacer(Modifier.width(48.dp))
                 }
-                Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                Row(
+                    Modifier.weight(1f).padding(horizontal = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     val rec = state.recording
                     if (rec is RecordingState.Active) RecordingPill(rec)
-                    else ConfigChip(state.activeConfig, iconRotation, onOpenSettings)
+                    else ConfigChip(state.activeConfig, onOpenSettings, Modifier.weight(1f, fill = false))
+                    if (state.larp != null || (state.backLenses.isNotEmpty() && !state.isRecording)) {
+                        LarpButton(on = state.larp != null, enabled = !state.isRecording) {
+                            view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                            engine.toggleLarp()
+                        }
+                    }
                 }
-                Row(Modifier.width(96.dp), horizontalArrangement = Arrangement.End) {
+                Row(Modifier.widthIn(min = 48.dp), horizontalArrangement = Arrangement.End) {
                     val caps = state.capabilities
-                    val nightAvailable = when (state.mode) {
+                    val nightAvailable = larp == null && when (state.mode) {
                         CaptureMode.VIDEO -> caps?.lowLightBoost == true
                         CaptureMode.PHOTO -> caps?.nightPhoto == true
                     }
@@ -244,9 +289,9 @@ fun CameraScreen(
                             if (state.night) Icons.Rounded.Bedtime else Icons.Rounded.BedtimeOff,
                             "Night", iconRotation, active = state.night, onClick = engine::toggleNight,
                         )
-                        Spacer(Modifier.width(8.dp))
+                        Spacer(Modifier.width(4.dp))
                     }
-                    if (caps?.hasFlash == true) {
+                    if (larp?.hasFlash ?: (caps?.hasFlash == true)) {
                         if (state.mode == CaptureMode.VIDEO) {
                             RoundIcon(
                                 if (state.torchOn) Icons.Rounded.FlashlightOn else Icons.Rounded.FlashlightOff,
@@ -270,17 +315,22 @@ fun CameraScreen(
                 visible = state.notice != null || state.error != null,
                 enter = fadeIn() + slideInVertically(), exit = fadeOut() + slideOutVertically(),
             ) {
-                val msg = state.error ?: state.notice.orEmpty()
-                Text(
-                    msg, color = VlogColors.OnSurface, fontSize = 13.sp,
-                    modifier = Modifier
-                        .padding(top = 10.dp)
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Color(0xE61A1C22))
-                        .clickable { engine.dismissNotice() }
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                )
+                // Keep the last message while the banner slides away.
+                var shown by remember { mutableStateOf("") }
+                (state.error ?: state.notice)?.let { shown = it }
+                val isError = state.error != null
+                Surface(
+                    onClick = { engine.dismissNotice() },
+                    shape = MaterialTheme.shapes.large,
+                    color = if (isError) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                    modifier = Modifier.padding(top = 8.dp).fillMaxWidth(),
+                ) {
+                    Row(Modifier.padding(16.dp, 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.Info, null, Modifier.size(20.dp))
+                        Spacer(Modifier.width(12.dp))
+                        Text(shown, style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
             }
             LaunchedEffect(state.notice) {
                 if (state.notice != null) {
@@ -319,7 +369,9 @@ fun CameraScreen(
             ) {
                 Box(Modifier.size(56.dp), contentAlignment = Alignment.Center) {
                     val rec = state.recording
-                    if (rec is RecordingState.Active) {
+                    if (rec is RecordingState.Active && larp != null) {
+                        // LARP takes can't be paused.
+                    } else if (rec is RecordingState.Active) {
                         RoundIcon(
                             if (rec.paused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
                             if (rec.paused) "Resume" else "Pause", iconRotation, size = 56.dp,
@@ -337,7 +389,7 @@ fun CameraScreen(
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.size(56.dp), contentAlignment = Alignment.Center) {
-                        if (!state.isRecording && state.frontLenses.isNotEmpty() && state.backLenses.isNotEmpty()) {
+                        if (!state.isRecording && larp == null && state.frontLenses.isNotEmpty() && state.backLenses.isNotEmpty()) {
                             RoundIcon(Icons.Rounded.Cameraswitch, "Switch camera", iconRotation, size = 56.dp, onClick = engine::flipCamera)
                         }
                     }
@@ -364,58 +416,142 @@ fun CameraScreen(
 
 // -------------------------------------------------------------------- pieces
 
+/** Controls sit on live video, so their containers let a little of it through. */
+private val overlayColor: Color
+    @Composable get() = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.72f)
+
 @Composable
 private fun RoundIcon(
     icon: ImageVector,
     description: String,
     rotation: Float,
     active: Boolean = false,
-    size: androidx.compose.ui.unit.Dp = 44.dp,
+    size: Dp = 48.dp,
     badge: String? = null,
     onClick: () -> Unit,
 ) {
-    Box(contentAlignment = Alignment.Center) {
-        Box(
-            Modifier
-                .size(size)
-                .clip(CircleShape)
-                .background(if (active) VlogColors.Accent.copy(alpha = 0.22f) else VlogColors.Scrim)
-                .clickable(onClick = onClick),
-            contentAlignment = Alignment.Center,
+    BadgedBox(
+        badge = {
+            badge?.let {
+                Badge(
+                    // Buttons sit at the screen edge, so keep it over the icon rather than hanging off the side.
+                    modifier = Modifier.offset(x = (-14).dp),
+                    containerColor = MaterialTheme.colorScheme.tertiary,
+                    contentColor = MaterialTheme.colorScheme.onTertiary,
+                ) { Text(it) }
+            }
+        },
+    ) {
+        FilledIconButton(
+            onClick = onClick,
+            modifier = Modifier.size(size),
+            colors = IconButtonDefaults.filledIconButtonColors(
+                containerColor = if (active) MaterialTheme.colorScheme.primary else overlayColor,
+                contentColor = if (active) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+            ),
         ) {
-            Icon(
-                icon, description,
-                tint = if (active) VlogColors.Accent else Color.White,
-                modifier = Modifier.size(size * 0.5f).rotate(rotation),
-            )
-        }
-        badge?.let {
-            Text(
-                it, fontSize = 10.sp, color = Color(0xFF231700), fontWeight = FontWeight.Bold,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .offset(y = 10.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(VlogColors.Accent)
-                    .padding(horizontal = 4.dp, vertical = 1.dp),
-            )
+            Icon(icon, description, Modifier.size(24.dp).rotate(rotation))
         }
     }
 }
 
 @Composable
-private fun ConfigChip(text: String, rotation: Float, onClick: () -> Unit) {
+private fun ConfigChip(text: String, onClick: () -> Unit, modifier: Modifier = Modifier) {
     if (text.isEmpty()) return
-    Text(
-        text,
-        color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.5.sp,
-        modifier = Modifier
-            .rotate(if (abs(rotation % 180f) > 45f) 0f else rotation)
-            .clip(RoundedCornerShape(50))
-            .background(VlogColors.Scrim)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 8.dp),
+    Surface(
+        onClick = onClick, shape = CircleShape, color = overlayColor,
+        contentColor = MaterialTheme.colorScheme.onSurface, modifier = modifier,
+    ) {
+        Text(
+            text, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+        )
+    }
+}
+
+/** Turns main + ultrawide recording on and off. Red while on. */
+@Composable
+private fun LarpButton(on: Boolean, enabled: Boolean, onToggle: () -> Unit) {
+    val container by animateColorAsState(if (on) VlogColors.Record else overlayColor, label = "larp")
+    val content by animateColorAsState(if (on) VlogColors.OnRecord else MaterialTheme.colorScheme.onSurface, label = "larpText")
+    Surface(
+        checked = on,
+        onCheckedChange = { onToggle() },
+        enabled = enabled,
+        shape = CircleShape,
+        color = container,
+        contentColor = content,
+        border = if (on) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+    ) {
+        Text(
+            "LARP", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, maxLines = 1,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+        )
+    }
+}
+
+/** Live ultrawide picture. The camera turns the landscape buffer upright itself. */
+@Composable
+private fun LarpPreview(engine: CameraEngine, modifier: Modifier) {
+    AndroidView(
+        factory = { context ->
+            SurfaceView(context).apply {
+                holder.setFixedSize(LARP_PREVIEW.width, LARP_PREVIEW.height)
+                holder.addCallback(object : SurfaceHolder.Callback {
+                    override fun surfaceCreated(holder: SurfaceHolder) = Unit
+                    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                        // It can briefly report the on-screen size first, which the camera wouldn't accept.
+                        if (width == LARP_PREVIEW.width && height == LARP_PREVIEW.height) engine.attachLarpPreview(holder.surface)
+                    }
+                    override fun surfaceDestroyed(holder: SurfaceHolder) = engine.detachLarpPreview()
+                })
+            }
+        },
+        modifier = modifier,
     )
+}
+
+private val LARP_PREVIEW = Size(1920, 1080)
+
+/** Outlines what the main camera is recording within the ultrawide picture. */
+@Composable
+private fun LarpOverlay(larp: LarpState, zoom: Float, showGrid: Boolean) {
+    if (!larp.ready) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(color = VlogColors.Record)
+        }
+        return
+    }
+    val fraction = (larp.mainFraction / zoom).coerceIn(0.02f, 1f)
+    BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        val width = maxWidth * fraction
+        val height = maxHeight * fraction
+        Canvas(Modifier.fillMaxSize()) {
+            val w = size.width * fraction
+            val h = size.height * fraction
+            val left = (size.width - w) / 2
+            val top = (size.height - h) / 2
+            clipRect(left, top, left + w, top + h, ClipOp.Difference) { drawRect(Color.Black.copy(alpha = 0.35f)) }
+        }
+        Box(Modifier.size(width, height).border(2.dp, VlogColors.Record)) {
+            if (showGrid) GridOverlay()
+        }
+        FeedLabel(
+            "Main ${zoomLabel(zoom)}x · ${larp.mainLabel}", VlogColors.Record, VlogColors.OnRecord,
+            Modifier.offset(y = -height / 2 - 18.dp),
+        )
+        FeedLabel(
+            "Ultrawide · ${larp.ultrawideLabel}", overlayColor, MaterialTheme.colorScheme.onSurface,
+            Modifier.align(Alignment.TopStart).padding(12.dp),
+        )
+    }
+}
+
+@Composable
+private fun FeedLabel(text: String, container: Color, content: Color, modifier: Modifier) {
+    Surface(modifier, shape = MaterialTheme.shapes.small, color = container, contentColor = content) {
+        Text(text, style = MaterialTheme.typography.labelMedium, maxLines = 1, modifier = Modifier.padding(8.dp, 4.dp))
+    }
 }
 
 @Composable
@@ -427,9 +563,9 @@ private fun RecordingPill(rec: RecordingState.Active) {
     val time = "%02d:%02d".format(Locale.US, totalSec / 60, totalSec % 60)
     Row(
         Modifier
-            .clip(RoundedCornerShape(50))
-            .background(if (rec.paused) VlogColors.Scrim else VlogColors.Record.copy(alpha = 0.9f))
-            .padding(horizontal = 14.dp, vertical = 7.dp),
+            .clip(CircleShape)
+            .background(if (rec.paused) MaterialTheme.colorScheme.surfaceContainerHigh else VlogColors.Record)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
@@ -440,12 +576,12 @@ private fun RecordingPill(rec: RecordingState.Active) {
                 .background(Color.White),
         )
         Spacer(Modifier.width(8.dp))
-        Text(time, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace)
+        Text(time, color = Color.White, style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"))
         Spacer(Modifier.width(10.dp))
         AudioMeter(rec.audioLevel)
         if (rec.paused) {
             Spacer(Modifier.width(8.dp))
-            Text("PAUSED", color = VlogColors.Accent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+            Text("Paused", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium)
         }
     }
 }
@@ -480,9 +616,10 @@ private fun zoomLabel(z: Float): String {
 
 @Composable
 private fun LensRow(state: EngineState, rotation: Float, onSelect: (Lens) -> Unit) {
-    val active = state.activeLens ?: return
+    val larp = state.larp != null
+    val active = (if (larp) state.larpLenses.firstOrNull() else state.activeLens) ?: return
     val isFront = active.facing == CameraSelector.LENS_FACING_FRONT
-    val lenses = if (isFront) state.frontLenses else state.backLenses
+    val lenses = if (larp) state.larpLenses else if (isFront) state.frontLenses else state.backLenses
     if (lenses.size <= 1 && !isFront) return
 
     // The chip that "owns" the current zoom: highest zoom preset on this camera not above the live zoom.
@@ -492,16 +629,16 @@ private fun LensRow(state: EngineState, rotation: Float, onSelect: (Lens) -> Uni
 
     Row(
         Modifier
-            .clip(RoundedCornerShape(50))
-            .background(VlogColors.Scrim)
+            .clip(CircleShape)
+            .background(overlayColor)
             .padding(4.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         lenses.forEach { lens ->
             val selected = lens.key == owner?.key
-            val size by animateDpAsState(if (selected) 44.dp else 36.dp, label = "lens")
-            val bg by animateColorAsState(if (selected) Color(0x33FFFFFF) else Color.Transparent, label = "lensbg")
+            val size by animateDpAsState(if (selected) 48.dp else 40.dp, label = "lens")
+            val bg by animateColorAsState(if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent, label = "lensbg")
             val text = when {
                 lens.label.isNotEmpty() -> lens.label
                 selected -> zoomLabel(state.zoomRatio) + "x"
@@ -518,9 +655,8 @@ private fun LensRow(state: EngineState, rotation: Float, onSelect: (Lens) -> Uni
             ) {
                 Text(
                     text,
-                    color = if (selected) VlogColors.Accent else Color.White,
-                    fontSize = if (selected) 13.sp else 12.sp,
-                    fontWeight = FontWeight.SemiBold,
+                    color = if (selected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface,
+                    style = MaterialTheme.typography.labelLarge,
                     modifier = Modifier.rotate(rotation),
                 )
             }
@@ -530,19 +666,19 @@ private fun LensRow(state: EngineState, rotation: Float, onSelect: (Lens) -> Uni
 
 @Composable
 private fun ModeSwitcher(mode: CaptureMode, onSelect: (CaptureMode) -> Unit) {
-    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        listOf(CaptureMode.VIDEO to "VIDEO", CaptureMode.PHOTO to "PHOTO").forEach { (m, label) ->
-            val selected = m == mode
-            Text(
-                label,
-                color = if (selected) Color(0xFF231700) else Color.White,
-                fontSize = 13.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(50))
-                    .background(if (selected) VlogColors.Accent else Color.Transparent)
-                    .clickable { onSelect(m) }
-                    .padding(horizontal = 16.dp, vertical = 7.dp),
-            )
+    val modes = listOf(
+        Triple(CaptureMode.VIDEO, "Video", Icons.Rounded.Videocam),
+        Triple(CaptureMode.PHOTO, "Photo", Icons.Rounded.PhotoCamera),
+    )
+    SingleChoiceSegmentedButtonRow(Modifier.width(240.dp)) {
+        modes.forEachIndexed { i, (m, label, icon) ->
+            SegmentedButton(
+                selected = m == mode,
+                onClick = { onSelect(m) },
+                shape = SegmentedButtonDefaults.itemShape(i, modes.size),
+                colors = SegmentedButtonDefaults.colors(inactiveContainerColor = overlayColor),
+                icon = { Icon(icon, null, Modifier.size(SegmentedButtonDefaults.IconSize)) },
+            ) { Text(label) }
         }
     }
 }
@@ -584,7 +720,7 @@ private fun ShutterButton(state: EngineState, onClick: () -> Unit) {
             )
         }
         if (state.capturing) {
-            CircularProgressIndicator(color = VlogColors.Accent, strokeWidth = 3.dp, modifier = Modifier.size(80.dp))
+            CircularProgressIndicator(color = MaterialTheme.colorScheme.primary, strokeWidth = 3.dp, modifier = Modifier.size(80.dp))
         }
     }
 }
@@ -599,11 +735,11 @@ private fun GalleryThumb(uri: Uri?, rotation: Float) {
     }
     Box(
         Modifier
-            .size(52.dp)
+            .size(56.dp)
             .rotate(rotation)
-            .clip(RoundedCornerShape(14.dp))
-            .background(VlogColors.SurfaceHigh)
-            .border(2.dp, Color.White.copy(alpha = 0.8f), RoundedCornerShape(14.dp))
+            .clip(MaterialTheme.shapes.large)
+            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+            .border(2.dp, MaterialTheme.colorScheme.outline, MaterialTheme.shapes.large)
             .clickable(enabled = uri != null) { uri?.let { openMedia(context, it) } },
     ) {
         bitmap?.let {
@@ -630,14 +766,14 @@ private fun ExposureSlider(state: EngineState, onChange: (Int) -> Unit) {
     Row(
         Modifier
             .padding(horizontal = 32.dp, vertical = 6.dp)
-            .clip(RoundedCornerShape(50))
-            .background(VlogColors.Scrim)
-            .padding(horizontal = 16.dp),
+            .clip(CircleShape)
+            .background(overlayColor)
+            .padding(start = 20.dp, end = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
             "%+.1f".format(Locale.US, local.roundToInt() * state.exposureStep),
-            color = VlogColors.Accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelLarge,
             modifier = Modifier.width(44.dp),
         )
         Slider(
@@ -647,17 +783,9 @@ private fun ExposureSlider(state: EngineState, onChange: (Int) -> Unit) {
                 onChange(it.roundToInt())
             },
             valueRange = range.first.toFloat()..range.last.toFloat(),
-            colors = SliderDefaults.colors(
-                thumbColor = VlogColors.Accent,
-                activeTrackColor = VlogColors.Accent,
-                inactiveTrackColor = Color.White.copy(alpha = 0.3f),
-            ),
             modifier = Modifier.weight(1f),
         )
-        Text(
-            "0", color = Color.White, fontSize = 13.sp,
-            modifier = Modifier.clickable { local = 0f; onChange(0) }.padding(8.dp),
-        )
+        TextButton(onClick = { local = 0f; onChange(0) }) { Text("Reset") }
     }
 }
 
@@ -703,7 +831,7 @@ private fun LevelOverlay() {
     val deviation = roll - nearest
     if (abs(deviation) > 20f) return
     val level = abs(deviation) < 1f
-    val color by animateColorAsState(if (level) VlogColors.Accent else Color.White.copy(alpha = 0.75f), label = "level")
+    val color by animateColorAsState(if (level) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.75f), label = "level")
     Canvas(Modifier.fillMaxSize()) {
         val cx = size.width / 2
         val cy = size.height / 2
@@ -741,7 +869,7 @@ private fun FocusRing(pos: Offset, key: Int, locked: Boolean) {
             .size(ringPx)
             .scale(scale.value)
             .alpha(alpha.value)
-            .border(1.5.dp, if (locked) VlogColors.Accent else Color.White, CircleShape),
+            .border(1.5.dp, if (locked) MaterialTheme.colorScheme.primary else Color.White, CircleShape),
     )
 }
 

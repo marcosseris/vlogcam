@@ -31,8 +31,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -45,10 +45,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -60,7 +58,6 @@ import com.vlogcam.app.data.SettingsRepository
 import com.vlogcam.app.ui.CameraScreen
 import com.vlogcam.app.ui.SettingsScreen
 import com.vlogcam.app.ui.theme.VlogCamTheme
-import com.vlogcam.app.ui.theme.VlogColors
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -209,24 +206,19 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun PermissionScreen(denied: Boolean, onRequest: () -> Unit) {
     Column(
-        Modifier.fillMaxSize().background(VlogColors.Background).padding(32.dp),
+        Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).padding(32.dp),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Icon(Icons.Rounded.Videocam, null, tint = VlogColors.Accent, modifier = Modifier.size(64.dp))
+        Icon(Icons.Rounded.Videocam, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(64.dp))
         Spacer(Modifier.height(20.dp))
-        Text("VlogCam needs the camera", color = VlogColors.OnSurface, fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
+        Text("VlogCam needs the camera", color = MaterialTheme.colorScheme.onBackground, style = MaterialTheme.typography.headlineSmall)
         Spacer(Modifier.height(10.dp))
         Text(
             "Allow camera and microphone access to record your trip. Nothing leaves your phone.",
-            color = VlogColors.Muted, fontSize = 15.sp, textAlign = TextAlign.Center,
+            color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyLarge, textAlign = TextAlign.Center,
         )
         Spacer(Modifier.height(28.dp))
-        Button(
-            onClick = onRequest,
-            colors = ButtonDefaults.buttonColors(containerColor = VlogColors.Accent, contentColor = Color(0xFF231700)),
-        ) {
-            Text(if (denied) "Open app settings" else "Allow access", fontWeight = FontWeight.SemiBold)
-        }
+        Button(onClick = onRequest) { Text(if (denied) "Open app settings" else "Allow access") }
     }
 }
