@@ -32,6 +32,9 @@ internal class CropRenderer(private val size: Size, encoderSurface: Surface) {
 
     @Volatile var zoom = 1f
 
+    /** Until this is set, frames are taken from the camera but not encoded. */
+    @Volatile var encoding = false
+
     /** Give this to the camera as an output. */
     lateinit var input: Surface
         private set
@@ -134,7 +137,7 @@ internal class CropRenderer(private val size: Size, encoderSurface: Surface) {
     private fun draw(st: SurfaceTexture) {
         try {
             st.updateTexImage()
-            if (!active) return
+            if (!active || !encoding) return
             GLES20.glUniform1f(zoomLocation, zoom)
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
             EGLExt.eglPresentationTimeANDROID(display, eglSurface, st.timestamp)

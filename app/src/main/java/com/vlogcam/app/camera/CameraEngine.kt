@@ -915,7 +915,7 @@ class CameraEngine(private val context: Context) {
                     notice = when {
                         result.error != null -> "Recording problem: ${result.error}"
                         shortfall.isNotEmpty() -> "Saved, but ${shortfall.joinToString(", ")}. " +
-                            if (cameraFps < plan.mainFps * 0.9f) "The cameras only ran at %.0f fps together.".format(Locale.US, cameraFps)
+                            if (cameraFps < plan.mainFps * 0.9f) "The cameras only ran at %.0f fps together, so the next take will use a slower setting.".format(Locale.US, cameraFps)
                             else "The cameras ran at %.0f fps, but encoding fell behind.".format(Locale.US, cameraFps)
                         else -> it.notice
                     },

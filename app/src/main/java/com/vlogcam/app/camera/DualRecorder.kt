@@ -53,6 +53,9 @@ internal class RateMeter {
         }
     }
 
+    /** True once there's enough past the first second to judge by. */
+    val settled get() = frames >= 10
+
     /** Falls back to the whole take when it's too short to skip anything. */
     fun fps(): Float = when {
         frames >= 10 && last > from -> (frames - 1) * 1_000_000f / (last - from)

@@ -35,7 +35,7 @@ and lets you switch off Google's image processing.
   (pinch or lens buttons) zooms the main camera's file and shrinks the rectangle; the ultrawide always records its full view.
 - Saves `VLOG_…_MAIN.mp4` and `VLOG_…_ULTRAWIDE.mp4` in HEVC at up to 200 and 150 Mb/s, both with the same soundtrack so they line up in an editor.
   That's about 2.5 GB a minute; long takes are split into parts before 4 GB.
-- If the phone refuses 4K60 + 4K30 together it steps down and says so, and after a take it tells you if either file fell short of its frame rate.
+- LARP checks the real speed when you turn it on. If the phone can't run 4K60 + 4K30 together (some accept it, then run at 30) it steps down and says so, and after a take it tells you if either file fell short of its frame rate.
 - SDR only, with no electronic stabilisation, pause or tap to focus. The rectangle is worked out from the lens specs, so very close subjects can sit slightly off.
 
 **Photo**
@@ -75,7 +75,8 @@ Requires JDK 17+ and the Android SDK (platform 36).
 ```
 
 The APK is written to `app/build/outputs/apk/release/app-release.apk`. Release builds are signed with
-the debug key so they install straight away. Use your own keystore before distributing.
+the key at `VLOGCAM_KEYSTORE` if set, otherwise this machine's debug key. On GitHub, put the base64-encoded keystore in a
+`KEYSTORE_BASE64` repository secret so every build installs over the last one. Never commit the keystore.
 
 ## Honest limits
 

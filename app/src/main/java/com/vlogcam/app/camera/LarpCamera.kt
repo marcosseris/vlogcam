@@ -22,6 +22,7 @@ import android.view.Surface
 import com.vlogcam.app.data.Bitrate
 import com.vlogcam.app.data.Processing
 import com.vlogcam.app.data.VideoResolution
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
 
 private const val TAG = "VlogCam"
@@ -105,6 +106,11 @@ internal class LarpCamera(
     private var planIndex = 0
     private var recording = false
     private var cameraRate = RateMeter()
+
+    /** Running both lenses briefly before the first take, to see whether they really reach the plan's rate. */
+    private var probing = false
+    /** Ask for the ultrawide on every other frame only. Right at 60 fps, wrong if the cameras fall to 30. */
+    private var alternate = true
     private var stopping = false
     private var closing = false
     private var failed = false
@@ -248,8 +254,13 @@ internal class LarpCamera(
     private fun configure() {
         val camera = device ?: return
         val gen = ++generation
+        probing = false
         while (planIndex < rig.plans.size) {
             val plan = rig.plans[planIndex]
+            if (plan in tooFast) {
+                planIndex++
+                continue
+            }
             try {
                 val rec = DualRecorder(
                     context,
@@ -291,6 +302,7 @@ internal class LarpCamera(
             if (gen != generation || closing) return
             session = s
             try {
+                if (plan.mainFps > 30 && plan !in proven) return probe(gen, plan)
                 updateRequest(announce = true)
             } catch (e: Exception) {
                 Log.w(TAG, "LARP preview failed", e)
@@ -306,6 +318,36 @@ internal class LarpCamera(
             planIndex++
             configure()
         }
+    }
+
+    /** Phones can accept 60 fps from two lenses and then quietly run at 30. Better to find out before a take. */
+    private fun probe(gen: Int, plan: LarpPlan) {
+        probing = true
+        cameraRate = RateMeter()
+        updateRequest()
+        handler.postDelayed({
+            if (gen != generation || closing || !probing) return@postDelayed
+            probing = false
+            val fps = cameraRate.fps()
+            Log.i(TAG, "LARP probe of $plan ran at $fps fps")
+            if (fps >= plan.mainFps * 0.9f) {
+                proven += plan
+                runCatching { updateRequest(announce = true) }.onFailure { fail("Couldn't start LARP: ${it.message}") }
+                queuedStart?.also { queuedStart = null }?.invoke()
+            } else {
+                // The ultrawide was only feeding the small viewfinder, so a lower ultrawide resolution won't help.
+                tooFast += LarpPlan.LADDER.filter { it.mainFps >= plan.mainFps }
+                rebuild()
+            }
+        }, 2500)
+    }
+
+    /** Replaces the session, moving down to a slower plan if this one turned out too fast. */
+    private fun rebuild() {
+        session?.close()
+        session = null
+        releaseOutputs()
+        configure()
     }
 
     private fun request(camera: CameraDevice, plan: LarpPlan): CaptureRequest.Builder {
@@ -344,19 +386,19 @@ internal class LarpCamera(
         val takingFrames = recording && !stopping
         fun frame(withUltrawide: Boolean) = request(camera, plan).apply {
             addTarget(previewSurface)
-            if (takingFrames) {
-                renderer?.let { addTarget(it.input) }
-                if (withUltrawide) recorder?.let { addTarget(it.ultrawideSurface) }
+            if (takingFrames || probing) renderer?.let { addTarget(it.input) }
+            if (takingFrames && withUltrawide) {
+                recorder?.let { addTarget(it.ultrawideSurface) }
             }
         }.build()
         // Both lenses share one capture rate, so at 60 only every other frame asks for the 4K ultrawide picture.
         // That gives a 30 fps file without the phone processing 4K frames nobody wants. The small preview
         // stays in every frame so that lens never stops.
-        val frames = if (takingFrames && plan.mainFps == plan.ultrawideFps * 2) listOf(frame(true), frame(false)) else listOf(frame(true))
+        val frames = if (takingFrames && alternate && plan.mainFps == plan.ultrawideFps * 2) listOf(frame(true), frame(false)) else listOf(frame(true))
         var announced = !announce
         s.setRepeatingBurst(frames, object : CameraCaptureSession.CaptureCallback() {
             override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
-                if (takingFrames && gen == generation) result[CaptureResult.SENSOR_TIMESTAMP]?.let { cameraRate.add(it / 1000) }
+                if ((takingFrames || probing) && gen == generation) result[CaptureResult.SENSOR_TIMESTAMP]?.let { cameraRate.add(it / 1000) }
                 if (announced || gen != generation) return
                 announced = true
                 val c = rig.chars
@@ -404,13 +446,15 @@ internal class LarpCamera(
     private fun beginTake(name: String, rotation: Int, audio: Boolean) {
         if (recording || closing || failed) return
         val rec = recorder
-        if (rec == null || session == null) {
+        if (rec == null || session == null || probing) {
             queuedStart = { beginTake(name, rotation, audio) }
             return
         }
         recording = true
         stopping = false
+        alternate = true
         cameraRate = RateMeter()
+        val rate = cameraRate
         val plan = rig.plans[planIndex]
         val sensor = rig.chars[CameraCharacteristics.SENSOR_ORIENTATION] ?: 90
         notify { onRecording(0, 0f, 0) }
@@ -419,6 +463,16 @@ internal class LarpCamera(
             onProgress = { d, a, b -> notify { onRecording(d, a, b) } },
             onFinished = { result -> handler.post { finishTake(result, plan) } },
         )
+        if (plan.mainFps > 30) {
+            // If the cameras slow to 30 after all, skipping frames would leave the ultrawide with only 15.
+            handler.postDelayed({
+                if (rate === cameraRate && recording && !stopping && rate.fps() < 45f) {
+                    alternate = false
+                    runCatching { updateRequest() }
+                }
+            }, 2000)
+        }
+        renderer?.encoding = true
         runCatching { updateRequest() }.onFailure {
             Log.e(TAG, "Couldn't start LARP feeds", it)
             rec.stop()
@@ -442,11 +496,13 @@ internal class LarpCamera(
         val cameraFps = cameraRate.fps()
         Log.i(TAG, "LARP take: camera $cameraFps fps, main ${result.mainFps}, ultrawide ${result.ultrawideFps}, plan $plan")
         notify { onRecorded(result, plan, cameraFps) }
+        if (plan.mainFps > 30 && cameraRate.settled && cameraFps < plan.mainFps * 0.9f) tooFast += plan
         // Encoders are good for one take, so the session needs new ones.
+        if (!closing && !failed) return rebuild()
         session?.close()
         session = null
         releaseOutputs()
-        if (closing) shutDown() else if (!failed) configure()
+        if (closing) shutDown()
     }
 
     private fun releaseOutputs() {
@@ -486,5 +542,11 @@ internal class LarpCamera(
         mainExecutor.execute(done)
         handler.removeCallbacksAndMessages(null)
         thread.quitSafely()
+    }
+
+    private companion object {
+        /** What earlier sessions learned about this phone, kept until the app is closed. */
+        val proven: MutableSet<LarpPlan> = ConcurrentHashMap.newKeySet()
+        val tooFast: MutableSet<LarpPlan> = ConcurrentHashMap.newKeySet()
     }
 }

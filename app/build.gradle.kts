@@ -12,8 +12,20 @@ android {
         applicationId = "com.vlogcam.app"
         minSdk = 29
         targetSdk = 36
-        versionCode = 2
-        versionName = "1.1"
+        versionCode = 3
+        versionName = "1.2"
+    }
+
+    // Android only installs an update signed with the same key as the installed app. Builds that have the
+    // permanent key pass its path here; without it, each machine's own debug key is used.
+    val permanentKey = System.getenv("VLOGCAM_KEYSTORE")?.let(::file)?.takeIf { it.exists() }
+    signingConfigs {
+        create("permanent") {
+            storeFile = permanentKey
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
     }
 
     buildTypes {
@@ -21,9 +33,7 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            // Signed with the debug key so the release APK installs straight away.
-            // Swap in your own signing config before publishing anywhere.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName(if (permanentKey != null) "permanent" else "debug")
         }
     }
 
