@@ -1,6 +1,7 @@
 package com.vlogcam.app.camera
 
 import android.Manifest
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.ContentUris
 import android.content.ContentValues
@@ -20,6 +21,7 @@ import android.util.Log
 import android.util.Range
 import android.util.Size
 import android.view.Surface
+import android.view.animation.AccelerateDecelerateInterpolator
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.core.AspectRatio
@@ -76,6 +78,8 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.ln
 
 private const val TAG = "VlogCam"
 internal const val ALBUM = "DCIM/VlogCam"
@@ -144,6 +148,8 @@ class CameraEngine(private val context: Context) {
     private var lastBackLensKey: String? = null
     private var rotation = Surface.ROTATION_0
 
+    private var zoomAnimator: ValueAnimator? = null
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private var larpCamera: LarpCamera? = null
     private var larpClosing = false
@@ -174,6 +180,7 @@ class CameraEngine(private val context: Context) {
     }
 
     fun release() {
+        stopZoomGlide()
         recording?.stop()
         recording = null
         _state.update { it.copy(larp = null) }
@@ -389,6 +396,7 @@ class CameraEngine(private val context: Context) {
         }
         val caps = capabilitiesFor(lens)
 
+        stopZoomGlide()
         camera?.cameraInfo?.zoomState?.removeObservers(lifecycleOwner)
         p.unbindAll()
         camera = null
@@ -663,13 +671,13 @@ class CameraEngine(private val context: Context) {
     }
 
     fun selectLens(lens: Lens) {
-        if (_state.value.larp != null) return setZoom(lens.zoomRatio)
+        if (_state.value.larp != null) return glideZoom(lens.zoomRatio)
         val cur = currentLens
         if (lens.facing != CameraSelector.LENS_FACING_FRONT) lastBackLensKey = lens.key
         if (cur != null && cur.cameraId == lens.cameraId && camera != null) {
             lensKey = lens.key
-            camera?.cameraControl?.setZoomRatio(lens.zoomRatio)
             _state.update { it.copy(activeLensKey = lens.key) }
+            glideZoom(lens.zoomRatio)
             return
         }
         if (recording != null) return
@@ -690,7 +698,33 @@ class CameraEngine(private val context: Context) {
         selectLens(target)
     }
 
+    /** Zooms smoothly to a lens button's preset. A pinch takes over straight away. */
+    private fun glideZoom(target: Float) {
+        val running = zoomAnimator?.takeIf { it.isRunning }
+        val from = ln(running?.let { exp(it.animatedValue as Float) } ?: _state.value.zoomRatio)
+        val to = ln(target)
+        running?.cancel()
+        // Animating the logarithm makes 0.5x to 1x feel as fast as 1x to 2x.
+        zoomAnimator = ValueAnimator.ofFloat(from, to).apply {
+            duration = (350 + 150 * abs(to - from)).toLong().coerceAtMost(800)
+            interpolator = AccelerateDecelerateInterpolator()
+            // Land exactly on the preset, free of rounding.
+            addUpdateListener { applyZoom(if (it.animatedFraction >= 1f) target else exp(it.animatedValue as Float)) }
+            start()
+        }
+    }
+
+    private fun stopZoomGlide() {
+        zoomAnimator?.cancel()
+        zoomAnimator = null
+    }
+
     fun setZoom(ratio: Float) {
+        stopZoomGlide()
+        applyZoom(ratio)
+    }
+
+    private fun applyZoom(ratio: Float) {
         val st = _state.value
         val target = ratio.coerceIn(st.minZoom, st.maxZoom)
         if (st.larp != null) {
@@ -781,6 +815,7 @@ class CameraEngine(private val context: Context) {
     /** Turns LARP mode on or off. Recording still waits for the shutter. */
     fun toggleLarp() {
         if (_state.value.isRecording || provider == null) return
+        stopZoomGlide()
         if (_state.value.larp != null) {
             _state.update { it.copy(larp = null) }
             leaveLarp()

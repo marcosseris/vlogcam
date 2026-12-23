@@ -14,7 +14,7 @@ and lets you switch off Google's image processing.
 ## Features
 
 **Every camera on the phone**
-- Rear ultrawide (.5), main (1x) and 2x lens buttons, pinch to zoom, and a selfie camera.
+- Rear ultrawide (.5), main (1x) and 2x lens buttons that glide between zoom levels, pinch to zoom, and a selfie camera.
   On Pixels the ultrawide and main sensors sit behind one "logical" camera, so switching is seamless (like the stock app).
 - Any extra cameras the phone lists separately, including USB/UVC cameras, are found and added automatically.
 
