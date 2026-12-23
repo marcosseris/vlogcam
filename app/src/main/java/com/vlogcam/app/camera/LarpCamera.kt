@@ -8,6 +8,7 @@ import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
@@ -70,7 +71,8 @@ internal class LarpCamera(
     interface Listener {
         fun onReady(ready: Ready)
         fun onRecording(durationNanos: Long, audioLevel: Float, bytes: Long)
-        fun onRecorded(result: DualResult, plan: LarpPlan)
+        /** @param cameraFps rate the camera itself ran at, to tell a slow camera from a slow encoder. */
+        fun onRecorded(result: DualResult, plan: LarpPlan, cameraFps: Float)
         /** LARP can't go on. The receiver should [close] this. */
         fun onFailed(message: String)
     }
@@ -102,6 +104,7 @@ internal class LarpCamera(
     private var renderer: CropRenderer? = null
     private var planIndex = 0
     private var recording = false
+    private var cameraRate = RateMeter()
     private var stopping = false
     private var closing = false
     private var failed = false
@@ -167,6 +170,7 @@ internal class LarpCamera(
             val size = Size(res.width, res.height)
             if (map.getOutputSizes(MediaCodec::class.java)?.contains(size) != true) return false
             val fastest = map.getOutputMinFrameDuration(MediaCodec::class.java, size)
+            Log.i(TAG, "Lens $pid: $size at up to ${if (fastest > 0) 1_000_000_000L / fastest else 0} fps")
             return fastest == 0L || fastest <= 1_050_000_000L / fps
         }
         val rates = chars[CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES].orEmpty()
@@ -249,8 +253,8 @@ internal class LarpCamera(
             try {
                 val rec = DualRecorder(
                     context,
-                    FeedSpec(plan.main.toSize(), plan.mainFps, plan.mainFps, maxBitrate(plan.main, plan.mainFps)),
-                    FeedSpec(plan.ultrawide.toSize(), plan.ultrawideFps, plan.mainFps, maxBitrate(plan.ultrawide, plan.ultrawideFps)),
+                    FeedSpec(plan.main.toSize(), plan.mainFps, maxBitrate(plan.main, plan.mainFps)),
+                    FeedSpec(plan.ultrawide.toSize(), plan.ultrawideFps, maxBitrate(plan.ultrawide, plan.ultrawideFps)),
                 )
                 recorder = rec
                 val crop = CropRenderer(plan.main.toSize(), rec.mainSurface).also { it.zoom = zoom }
@@ -337,15 +341,22 @@ internal class LarpCamera(
         val camera = device ?: return
         val plan = rig.plans[planIndex]
         val gen = generation
-        val builder = request(camera, plan)
-        builder.addTarget(previewSurface)
-        if (recording && !stopping) {
-            recorder?.let { builder.addTarget(it.ultrawideSurface) }
-            renderer?.let { builder.addTarget(it.input) }
-        }
+        val takingFrames = recording && !stopping
+        fun frame(withUltrawide: Boolean) = request(camera, plan).apply {
+            addTarget(previewSurface)
+            if (takingFrames) {
+                renderer?.let { addTarget(it.input) }
+                if (withUltrawide) recorder?.let { addTarget(it.ultrawideSurface) }
+            }
+        }.build()
+        // Both lenses share one capture rate, so at 60 only every other frame asks for the 4K ultrawide picture.
+        // That gives a 30 fps file without the phone processing 4K frames nobody wants. The small preview
+        // stays in every frame so that lens never stops.
+        val frames = if (takingFrames && plan.mainFps == plan.ultrawideFps * 2) listOf(frame(true), frame(false)) else listOf(frame(true))
         var announced = !announce
-        s.setRepeatingRequest(builder.build(), object : CameraCaptureSession.CaptureCallback() {
+        s.setRepeatingBurst(frames, object : CameraCaptureSession.CaptureCallback() {
             override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+                if (takingFrames && gen == generation) result[CaptureResult.SENSOR_TIMESTAMP]?.let { cameraRate.add(it / 1000) }
                 if (announced || gen != generation) return
                 announced = true
                 val c = rig.chars
@@ -399,6 +410,7 @@ internal class LarpCamera(
         }
         recording = true
         stopping = false
+        cameraRate = RateMeter()
         val plan = rig.plans[planIndex]
         val sensor = rig.chars[CameraCharacteristics.SENSOR_ORIENTATION] ?: 90
         notify { onRecording(0, 0f, 0) }
@@ -427,7 +439,9 @@ internal class LarpCamera(
     private fun finishTake(result: DualResult, plan: LarpPlan) {
         recording = false
         stopping = false
-        notify { onRecorded(result, plan) }
+        val cameraFps = cameraRate.fps()
+        Log.i(TAG, "LARP take: camera $cameraFps fps, main ${result.mainFps}, ultrawide ${result.ultrawideFps}, plan $plan")
+        notify { onRecorded(result, plan, cameraFps) }
         // Encoders are good for one take, so the session needs new ones.
         session?.close()
         session = null

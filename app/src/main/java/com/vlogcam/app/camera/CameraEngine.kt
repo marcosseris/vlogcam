@@ -900,7 +900,7 @@ class CameraEngine(private val context: Context) {
         override fun onRecording(durationNanos: Long, audioLevel: Float, bytes: Long) =
             _state.update { it.copy(recording = RecordingState.Active(durationNanos, false, audioLevel, bytes)) }
 
-        override fun onRecorded(result: DualResult, plan: LarpPlan) {
+        override fun onRecorded(result: DualResult, plan: LarpPlan, cameraFps: Float) {
             fun slow(name: String, got: Float, wanted: Int) =
                 if (got < wanted * 0.9f) "$name reached %.0f of %d fps".format(Locale.US, got, wanted) else null
             val shortfall = listOfNotNull(
@@ -914,7 +914,9 @@ class CameraEngine(private val context: Context) {
                     captureCount = it.captureCount + if (result.mainUri != null) 1 else 0,
                     notice = when {
                         result.error != null -> "Recording problem: ${result.error}"
-                        shortfall.isNotEmpty() -> "Saved, but the phone couldn't keep up: ${shortfall.joinToString(", ")}"
+                        shortfall.isNotEmpty() -> "Saved, but ${shortfall.joinToString(", ")}. " +
+                            if (cameraFps < plan.mainFps * 0.9f) "The cameras only ran at %.0f fps together.".format(Locale.US, cameraFps)
+                            else "The cameras ran at %.0f fps, but encoding fell behind.".format(Locale.US, cameraFps)
                         else -> it.notice
                     },
                 )

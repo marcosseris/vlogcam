@@ -11,6 +11,7 @@ import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Process
 import android.util.Log
 import android.util.Size
 import android.view.Surface
@@ -35,7 +36,7 @@ internal class CropRenderer(private val size: Size, encoderSurface: Surface) {
     lateinit var input: Surface
         private set
 
-    private val thread = HandlerThread("larp-gl").apply { start() }
+    private val thread = HandlerThread("larp-gl", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
     private val handler = Handler(thread.looper)
 
     private var display: EGLDisplay = EGL14.EGL_NO_DISPLAY

@@ -16,6 +16,7 @@ import android.net.Uri
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.ParcelFileDescriptor
+import android.os.Process
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Log
@@ -31,8 +32,34 @@ private const val TAG = "VlogCam"
 private const val MAX_FILE_BYTES = 3_800_000_000L
 private const val SAMPLE_RATE = 48_000
 
-/** @param cameraFps rate the camera delivers at; frames beyond [fps] are dropped. */
-internal data class FeedSpec(val size: Size, val fps: Int, val cameraFps: Int, val bitrate: Int)
+internal data class FeedSpec(val size: Size, val fps: Int, val bitrate: Int)
+
+/** Average frame rate, leaving out the first second while the cameras settle. */
+internal class RateMeter {
+    private var start = -1L
+    private var from = -1L
+    private var last = -1L
+    private var frames = 0
+    private var early = 0
+
+    fun add(timeUs: Long) {
+        if (start < 0) start = timeUs
+        last = timeUs
+        if (timeUs - start < 1_000_000) {
+            early++
+        } else {
+            if (from < 0) from = timeUs
+            frames++
+        }
+    }
+
+    /** Falls back to the whole take when it's too short to skip anything. */
+    fun fps(): Float = when {
+        frames >= 10 && last > from -> (frames - 1) * 1_000_000f / (last - from)
+        early + frames >= 2 && last > start -> (early + frames - 1) * 1_000_000f / (last - start)
+        else -> 0f
+    }
+}
 
 internal data class DualResult(
     val mainUri: Uri?,
@@ -50,7 +77,7 @@ internal data class DualResult(
  */
 internal class DualRecorder(private val context: Context, mainSpec: FeedSpec, ultrawideSpec: FeedSpec) {
 
-    private val thread = HandlerThread("larp-media").apply { start() }
+    private val thread = HandlerThread("larp-media", Process.THREAD_PRIORITY_VIDEO).apply { start() }
     private val handler = Handler(thread.looper)
     private val io = Executors.newSingleThreadExecutor()
 
@@ -308,7 +335,7 @@ internal class DualRecorder(private val context: Context, mainSpec: FeedSpec, ul
         var firstPts = -1L
         var lastPts = -1L
         var bytes = 0L
-        private var frames = 0
+        private val rate = RateMeter()
         private var clockOffset = 0L
 
         init {
@@ -322,8 +349,8 @@ internal class DualRecorder(private val context: Context, mainSpec: FeedSpec, ul
                 setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
                 setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
                 setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
-                // Both lenses share one capture rate, so a slower feed has to shed the extra frames here.
-                if (spec.cameraFps > spec.fps) setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, spec.fps.toFloat())
+                // Without this the encoder may clock itself for less than two live 4K feeds need.
+                setInteger(MediaFormat.KEY_OPERATING_RATE, spec.fps)
             }
             val encoder = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
                 .filter { it.isEncoder && !it.isAlias && mime in it.supportedTypes }
@@ -382,7 +409,7 @@ internal class DualRecorder(private val context: Context, mainSpec: FeedSpec, ul
             info.presentationTimeUs += clockOffset
             if (firstPts < 0) firstPts = info.presentationTimeUs
             lastPts = info.presentationTimeUs
-            frames++
+            rate.add(info.presentationTimeUs)
             bytes += info.size
             if (muxing) {
                 writeVideo(buffer, info)
@@ -429,8 +456,7 @@ internal class DualRecorder(private val context: Context, mainSpec: FeedSpec, ul
             current = null
         }
 
-        fun measuredFps(): Float =
-            if (frames < 2 || lastPts <= firstPts) 0f else (frames - 1) * 1_000_000f / (lastPts - firstPts)
+        fun measuredFps(): Float = rate.fps()
 
         fun release() {
             runCatching { codec.stop() }
